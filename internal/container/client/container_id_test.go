@@ -10,9 +10,11 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	dockerContainer "github.com/moby/moby/api/types/container"
@@ -20,12 +22,23 @@ import (
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	mockContainerClient "github.com/nicholas-fedor/watchtower/internal/container/client/mocks"
+	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/containerfixture"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/logcapture"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/modelfixture"
 )
 
 const testHostname = "test-hostname"
+
+// Container IDs for the detection tests.
+const (
+	// selfID is Watchtower's own container.
+	selfID = "2222222222222222222222222222222222222222222222222222222222222222"
+	// otherID is another Watchtower container.
+	otherID = "3333333333333333333333333333333333333333333333333333333333333333"
+	// orchestratorID is the ephemeral orchestrator's ID.
+	orchestratorID = "4444444444444444444444444444444444444444444444444444444444444444"
+)
 
 // writeProcFile adds a file with content at the absolute path to fsys, stored
 // relative to the root as io/fs requires.
@@ -338,11 +351,11 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 	t.Run("should return the correct container ID or error", func(t *testing.T) {
 		tests := []struct {
 			name        string
-			setup       func(t *testing.T, mockClient *mockContainerClient.MockContainerLister)
+			setup       func(t *testing.T, mockClient *mockContainerClient.MockContainerReader)
 			want        container.ContainerID
 			wantErrText string
 		}{
-			{name: "when a container with matching hostname is found", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when a container with matching hostname is found", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				expectedID := container.ContainerID("hostname-container-id")
@@ -361,7 +374,7 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 
 				mockClient.EXPECT().ListContainers(context.Background()).Return([]*container.Container{mockContainer}, nil)
 			}, want: container.ContainerID("hostname-container-id"), wantErrText: ""},
-			{name: "when no container with matching hostname is found", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when no container with matching hostname is found", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				hostname := testHostname
@@ -380,12 +393,12 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 
 				mockClient.EXPECT().ListContainers(context.Background()).Return([]*container.Container{mockContainer}, nil)
 			}, want: container.ContainerID(""), wantErrText: "no container found with matching hostname"},
-			{name: "when HOSTNAME environment variable is not set", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when HOSTNAME environment variable is not set", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				// HOSTNAME is not set.
 			}, want: container.ContainerID(""), wantErrText: "HOSTNAME environment variable is not set"},
-			{name: "when container listing fails", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when container listing fails", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				hostname := testHostname
@@ -397,7 +410,7 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 
 				mockClient.EXPECT().ListContainers(context.Background()).Return(nil, expectedError)
 			}, want: container.ContainerID(""), wantErrText: "failed to list containers: connection refused"},
-			{name: "when container info is nil", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when container info is nil", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				hostname := testHostname
@@ -420,7 +433,7 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 					ListContainers(context.Background()).
 					Return([]*container.Container{containerNilInfo, mockContainerMatching}, nil)
 			}, want: container.ContainerID("matching-container-id"), wantErrText: ""},
-			{name: "when container config is nil", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when container config is nil", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				hostname := testHostname
@@ -447,7 +460,7 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 					ListContainers(context.Background()).
 					Return([]*container.Container{mockContainerNilConfig, mockContainerMatching}, nil)
 			}, want: container.ContainerID("matching-container-id"), wantErrText: ""},
-			{name: "when multiple containers exist but only one matches hostname", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when multiple containers exist but only one matches hostname", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				hostname := testHostname
@@ -489,7 +502,7 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 					ListContainers(context.Background()).
 					Return([]*container.Container{mockContainer1, mockContainer2, mockContainerMatching, mockContainer3}, nil)
 			}, want: container.ContainerID("matching-container-id"), wantErrText: ""},
-			{name: "when multiple containers share hostname but only one is Watchtower", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when multiple containers share hostname but only one is Watchtower", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				hostname := testHostname
@@ -520,42 +533,6 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 					ListContainers(context.Background()).
 					Return([]*container.Container{nonWatchtowerContainer, watchtowerContainer}, nil)
 			}, want: container.ContainerID("watchtower-container-id"), wantErrText: ""},
-			{name: "when multiple Watchtower containers share hostname, prefer the non-old one", setup: func(t *testing.T, mockClient *mockContainerClient.MockContainerLister) {
-				t.Helper()
-
-				hostname := testHostname
-
-				// Set HOSTNAME environment variable
-				t.Setenv("HOSTNAME", hostname)
-
-				// Old first in list (simulates arbitrary daemon order)
-				oldContainer := modelfixture.Container(
-					containerfixture.WithHostname(hostname),
-					containerfixture.WithName("watchtower-old-6bfdffce0700"),
-					containerfixture.WithLabels(map[string]string{
-						"com.centurylinklabs.watchtower": "true",
-					}),
-					func(c *dockerContainer.InspectResponse, _ *dockerImage.InspectResponse) {
-						c.ID = "old-watchtower-id"
-					},
-				)
-
-				// Main (non-old) Watchtower
-				mainNamed := modelfixture.Container(
-					containerfixture.WithHostname(hostname),
-					containerfixture.WithName("watchtower"),
-					containerfixture.WithLabels(map[string]string{
-						"com.centurylinklabs.watchtower": "true",
-					}),
-					func(c *dockerContainer.InspectResponse, _ *dockerImage.InspectResponse) {
-						c.ID = "main-watchtower-id"
-					},
-				)
-
-				mockClient.EXPECT().
-					ListContainers(context.Background()).
-					Return([]*container.Container{oldContainer, mainNamed}, nil)
-			}, want: container.ContainerID("main-watchtower-id"), wantErrText: ""},
 		}
 
 		for _, tt := range tests {
@@ -564,7 +541,7 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 				t.Setenv("HOSTNAME", "")
 				require.NoError(t, os.Unsetenv("HOSTNAME"))
 
-				mockClient := mockContainerClient.NewMockContainerLister(t)
+				mockClient := mockContainerClient.NewMockContainerReader(t)
 
 				setup, want, wantErrText := tt.setup, tt.want, tt.wantErrText
 
@@ -572,7 +549,7 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 					setup(t, mockClient)
 				}
 
-				got, err := GetContainerIDFromHostname(newTestLogger(t), context.Background(), mockClient)
+				got, err := GetContainerIDFromHostname(newTestLogger(t), context.Background(), fstest.MapFS{}, mockClient)
 				if wantErrText != "" {
 					require.EqualError(t, err, wantErrText)
 					assert.Empty(t, got)
@@ -585,6 +562,164 @@ func TestGetContainerIDFromHostname(t *testing.T) {
 	})
 }
 
+// TestGetContainerIDFromHostname_ownContainer verifies how hostname matching
+// tells apart several containers that share Watchtower's hostname. It follows
+// the rules of the shared network namespace check and fails rather than guess.
+//
+// The test sets environment variables, so it does not run in parallel.
+func TestGetContainerIDFromHostname_ownContainer(t *testing.T) {
+	shared := containerfixture.WithHostname(testHostname)
+	self := watchtowerContainer(selfID, "/watchtower", "", shared)
+	other := watchtowerContainer(otherID, "/watchtower-b", "", shared)
+	oldName := otherOldName()
+
+	tests := []struct {
+		name string
+		// listed holds the containers the listing returns.
+		listed []*container.Container
+		// startTime makes /proc report when this container started.
+		startTime bool
+		// initOutside places PID 1 outside this container, as with a
+		// shared PID namespace.
+		initOutside bool
+		wantID      container.ContainerID
+		wantErr     error
+	}{
+		{
+			// Picking another instance that shares an explicit hostname
+			// would take over its scope.
+			name:    "several Watchtower containers share the hostname",
+			listed:  []*container.Container{other, self},
+			wantErr: errAmbiguousOwnContainer,
+		},
+		{
+			name: "several Watchtower containers told apart by their start",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, "/watchtower-b", "", shared,
+					startedAt(testProcessStarted.Add(-3*time.Second))),
+				watchtowerContainer(selfID, "/watchtower", "", shared,
+					startedAt(testProcessStarted.Add(500*time.Millisecond))),
+			},
+			startTime: true,
+			wantID:    selfID,
+		},
+		{
+			name: "several Watchtower containers started too close together",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, "/watchtower-b", "", shared,
+					startedAt(testProcessStarted.Add(time.Second))),
+				watchtowerContainer(selfID, "/watchtower", "", shared,
+					startedAt(testProcessStarted.Add(500*time.Millisecond))),
+			},
+			startTime: true,
+			wantErr:   errAmbiguousOwnContainer,
+		},
+		{
+			// PID 1 is the other instance's first process, so its start says
+			// nothing about this container.
+			name: "the other Watchtower container's start matches PID 1 outside this container",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, "/watchtower-b", "", shared,
+					startedAt(testProcessStarted.Add(500*time.Millisecond))),
+				watchtowerContainer(selfID, "/watchtower", "", shared,
+					startedAt(testProcessStarted.Add(-time.Hour))),
+			},
+			startTime:   true,
+			initOutside: true,
+			wantErr:     errAmbiguousOwnContainer,
+		},
+		{
+			// An image without the Watchtower label falls back to every
+			// container with the hostname, here sharing the network and PID
+			// namespaces of a VPN container.
+			name: "a container without the label started with PID 1 outside this container",
+			listed: []*container.Container{
+				modelfixture.Container(containerfixture.WithID(otherID), shared,
+					startedAt(testProcessStarted.Add(500*time.Millisecond))),
+				modelfixture.Container(containerfixture.WithID(selfID), shared,
+					startedAt(testProcessStarted.Add(-time.Hour))),
+			},
+			startTime:   true,
+			initOutside: true,
+			wantErr:     errAmbiguousOwnContainer,
+		},
+		{
+			// An orchestrator joins the network namespace Watchtower joins
+			// and so reports the same hostname.
+			name: "an ephemeral orchestrator shares the hostname",
+			listed: []*container.Container{
+				self,
+				watchtowerContainer(orchestratorID, "/watchtower-orchestrator-"+selfID, "", shared,
+					ephemeralOrchestrator()),
+			},
+			wantID: selfID,
+		},
+		{
+			name: "a paused Watchtower container shares the hostname",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, "/watchtower-b", "", shared, paused()),
+				self,
+			},
+			wantID: selfID,
+		},
+		{
+			// A rename-based self-update keeps the old container running
+			// while its replacement starts.
+			name:   "an old Watchtower container shares the hostname",
+			listed: []*container.Container{self, watchtowerContainer(otherID, oldName, "", shared)},
+			wantID: selfID,
+		},
+		{
+			name: "several containers without the Watchtower label share the hostname",
+			listed: []*container.Container{
+				modelfixture.Container(containerfixture.WithID(otherID), shared),
+				modelfixture.Container(containerfixture.WithID(selfID), shared),
+			},
+			wantErr: errAmbiguousOwnContainer,
+		},
+		{
+			// A Watchtower image without the Watchtower label leaves only
+			// the hostname to go by.
+			name: "only a stopped Watchtower container has the Watchtower label",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, "/watchtower-stopped", "", shared,
+					containerfixture.WithContainerState(dockerContainer.State{Status: dockerContainer.StateExited})),
+				modelfixture.Container(containerfixture.WithID(selfID), shared),
+			},
+			wantID: selfID,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HOSTNAME", testHostname)
+
+			fsys := fstest.MapFS{}
+			if tt.startTime {
+				writeStartTime(t, fsys)
+			}
+
+			if tt.initOutside {
+				writeMountNamespaces(t, fsys, hostMountNamespace)
+			}
+
+			client := mockContainerClient.NewMockContainerReader(t)
+			client.EXPECT().ListContainers(mock.Anything).Return(tt.listed, nil).Once()
+
+			id, err := GetContainerIDFromHostname(newTestLogger(t), t.Context(), fsys, client)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Empty(t, id)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantID, id)
+		})
+	}
+}
+
 // TestGetCurrentContainerID verifies that self container ID detection tries the
 // mountinfo file, then the cgroup file, then the hostname, and fails when all
 // three fail.
@@ -594,26 +729,29 @@ func TestGetCurrentContainerID(t *testing.T) {
 	t.Run("should return the correct container ID or error", func(t *testing.T) {
 		tests := []struct {
 			name           string
-			setup          func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerLister)
+			setup          func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerReader)
 			expectedID     container.ContainerID
 			expectError    bool
 			errorSubstring string
 		}{
-			{name: "when cgroup v2 detection succeeds", setup: func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when cgroup v2 detection succeeds", setup: func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				expectedID := container.ContainerID(
 					"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
 				)
 
-				// cgroup v2 detection succeeds.
+				// cgroup v2 detection succeeds and names a Watchtower container.
 				writeProcFile(t, fsys, "/proc/self/mountinfo",
 					"36 35 98:0 /var/lib/docker/containers/"+string(
 						expectedID,
 					)+"/resolv.conf /etc/resolv.conf rw,relatime shared:1 - overlay rw,lowerdir=/var/lib/docker/overlay2/l/...,upperdir=/var/lib/docker/overlay2/...,workdir=/var/lib/docker/overlay2/...,\n",
 				)
+
+				mockClient.EXPECT().GetCurrentWatchtowerContainer(context.Background(), expectedID).
+					Return(watchtowerContainer(string(expectedID), "/watchtower", ""), nil).Once()
 			}, expectedID: container.ContainerID("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"), expectError: false, errorSubstring: ""},
-			{name: "when cgroup v2 detection fails but cgroup v1 detection succeeds", setup: func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when cgroup v2 detection fails but cgroup v1 detection succeeds", setup: func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				expectedID := container.ContainerID(
@@ -627,7 +765,7 @@ func TestGetCurrentContainerID(t *testing.T) {
 			), expectError: false, errorSubstring: ""},
 			{
 				name: "when both cgroup v2 and cgroup v1 detection fail but hostname detection succeeds",
-				setup: func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerLister) {
+				setup: func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerReader) {
 					t.Helper()
 
 					expectedID := container.ContainerID("hostname-container-id")
@@ -655,7 +793,7 @@ func TestGetCurrentContainerID(t *testing.T) {
 				expectError:    false,
 				errorSubstring: "",
 			},
-			{name: "when all detection methods fail", setup: func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerLister) {
+			{name: "when all detection methods fail", setup: func(t *testing.T, fsys fstest.MapFS, mockClient *mockContainerClient.MockContainerReader) {
 				t.Helper()
 
 				// No mountinfo or cgroup file, and HOSTNAME is not set, so hostname
@@ -669,7 +807,7 @@ func TestGetCurrentContainerID(t *testing.T) {
 				t.Setenv("HOSTNAME", "")
 				require.NoError(t, os.Unsetenv("HOSTNAME"))
 
-				mockClient := mockContainerClient.NewMockContainerLister(t)
+				mockClient := mockContainerClient.NewMockContainerReader(t)
 
 				setup, expectedID, expectError, errorSubstring := tt.setup, tt.expectedID, tt.expectError, tt.errorSubstring
 
@@ -678,7 +816,7 @@ func TestGetCurrentContainerID(t *testing.T) {
 					setup(t, fsys, mockClient)
 				}
 
-				id, err := GetCurrentContainerID(newTestLogger(t), context.Background(), fsys, mockClient)
+				id, _, err := GetCurrentContainerID(newTestLogger(t), context.Background(), fsys, mockClient)
 				if expectError {
 					require.Error(t, err)
 					assert.Empty(t, id)
@@ -693,6 +831,483 @@ func TestGetCurrentContainerID(t *testing.T) {
 			})
 		}
 	})
+}
+
+// watchtowerContainer returns a running Watchtower container with the given
+// ID and name. A non-empty networkContainer makes it join that container's
+// network namespace, and extra updates apply after the others.
+func watchtowerContainer(id, name, networkContainer string, extra ...containerfixture.Update) *container.Container {
+	updates := []containerfixture.Update{
+		containerfixture.WithID(id),
+		containerfixture.WithName(name),
+		containerfixture.WithLabels(map[string]string{labels.Watchtower: "true"}),
+	}
+	if networkContainer != "" {
+		updates = append(updates, containerfixture.WithNetworkMode("container:"+networkContainer))
+	}
+
+	return modelfixture.Container(append(updates, extra...)...)
+}
+
+// startedAt sets a running container's recorded start.
+func startedAt(started time.Time) containerfixture.Update {
+	return containerfixture.WithContainerState(dockerContainer.State{
+		Running:   true,
+		Status:    dockerContainer.StateRunning,
+		StartedAt: started.UTC().Format(time.RFC3339Nano),
+	})
+}
+
+// otherOldName returns the name a self-update gives the container with
+// otherID.
+func otherOldName() string {
+	return "/" + watchtowerContainer(otherID, "", "").OldWatchtowerName()
+}
+
+// paused sets a paused state, which Docker reports as running too.
+func paused() containerfixture.Update {
+	return containerfixture.WithContainerState(dockerContainer.State{
+		Running: true,
+		Paused:  true,
+		Status:  dockerContainer.StatePaused,
+	})
+}
+
+// ephemeralOrchestrator labels a container as the ephemeral orchestrator of a
+// self-update, which also carries the Watchtower image's label.
+func ephemeralOrchestrator() containerfixture.Update {
+	return containerfixture.WithLabels(map[string]string{
+		labels.Watchtower:            "true",
+		labels.EphemeralOrchestrator: "true",
+	})
+}
+
+// Start ticks of 1/100 s since boot that writeStartTime writes, 5 s apart.
+const (
+	// testInitTicks is when PID 1 started.
+	testInitTicks = 19322773
+	// testOwnTicks is when this process started.
+	testOwnTicks = testInitTicks + 500
+)
+
+// testProcessStarted is when the /proc files writeStartTime writes say this
+// container started: 5 s before this package was initialized.
+var testProcessStarted = initialized.Add(-5 * time.Second)
+
+// Mount namespace links for the start time tests.
+const (
+	// containerMountNamespace is the mount namespace of this container.
+	containerMountNamespace = "mnt:[4026532001]"
+	// hostMountNamespace is the mount namespace of the host or of another
+	// container.
+	hostMountNamespace = "mnt:[4026531841]"
+)
+
+// writeMountNamespaces writes the mount namespace links of this process, in
+// this container, and of PID 1, in first.
+func writeMountNamespaces(t *testing.T, fsys fstest.MapFS, first string) {
+	t.Helper()
+
+	fsys["proc/self/ns/mnt"] = &fstest.MapFile{Data: []byte(containerMountNamespace), Mode: fs.ModeSymlink}
+	fsys["proc/1/ns/mnt"] = &fstest.MapFile{Data: []byte(first), Mode: fs.ModeSymlink}
+}
+
+// statLine returns a /proc stat file line for a process that started ticks
+// after boot. Its command name holds a space and a parenthesis.
+func statLine(ticks int64) string {
+	return fmt.Sprintf("1 (watch) tower) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 %d 1234 5\n", ticks)
+}
+
+// writeStartTime writes the /proc files that place this container's start at
+// testProcessStarted, with PID 1 in this container.
+func writeStartTime(t *testing.T, fsys fstest.MapFS) {
+	t.Helper()
+
+	writeMountNamespaces(t, fsys, containerMountNamespace)
+	writeProcFile(t, fsys, "/proc/self/stat", statLine(testOwnTicks))
+	writeProcFile(t, fsys, "/proc/1/stat", statLine(testInitTicks))
+}
+
+// TestContainerStartedAt verifies that the start of this container's first
+// process is derived from this package's initialization and the start ticks
+// in /proc, and that missing or malformed files fail, as does a PID 1 outside
+// this container's mount namespace.
+func TestContainerStartedAt(t *testing.T) {
+	t.Parallel()
+
+	// started is when this package was initialized in the fixed-time cases.
+	started := time.Date(2026, 11, 24, 12, 0, 5, 300_000_000, time.UTC)
+
+	t.Run("moves back by the ticks between the two starts", func(t *testing.T) {
+		t.Parallel()
+
+		fsys := fstest.MapFS{}
+		writeStartTime(t, fsys)
+
+		got, err := containerStartedAt(fsys, started)
+		require.NoError(t, err)
+		assert.True(t, started.Add(-5*time.Second).Equal(got), "got %v", got)
+	})
+
+	t.Run("matches the right container whatever the boot time says", func(t *testing.T) {
+		t.Parallel()
+
+		// Docker recorded both starts. A clock step of 3.1 s after this
+		// process started moves the boot time in /proc/stat, which would
+		// place this container's start on the other container's.
+		self := modelfixture.Container(startedAt(time.Date(2026, 11, 24, 12, 0, 0, 300_000_000, time.UTC)))
+		other := modelfixture.Container(startedAt(time.Date(2026, 11, 24, 12, 0, 3, 400_000_000, time.UTC)))
+
+		// bootTime is the boot time that matches started without a step.
+		bootTime := started.Add(-testOwnTicks * (time.Second / userHZ))
+
+		for _, step := range []time.Duration{0, 3100 * time.Millisecond} {
+			t.Run(step.String(), func(t *testing.T) {
+				t.Parallel()
+
+				fsys := fstest.MapFS{}
+				writeStartTime(t, fsys)
+				writeProcFile(t, fsys, "/proc/stat", fmt.Sprintf("btime %d\n", bootTime.Add(step).Unix()))
+
+				got, err := containerStartedAt(fsys, started)
+				require.NoError(t, err)
+
+				selfStarted, ok := self.StartedAt()
+				require.True(t, ok)
+				otherStarted, ok := other.StartedAt()
+				require.True(t, ok)
+
+				assert.LessOrEqual(t, got.Sub(selfStarted).Abs(), startTimeTolerance)
+				assert.Greater(t, got.Sub(otherStarted).Abs(), startTimeTolerance)
+			})
+		}
+	})
+
+	t.Run("reads starts long after boot", func(t *testing.T) {
+		t.Parallel()
+
+		// 10000000000 ticks of 1/100 s are about 3.2 years.
+		fsys := fstest.MapFS{}
+		writeMountNamespaces(t, fsys, containerMountNamespace)
+		writeProcFile(t, fsys, "/proc/self/stat", statLine(10000000500))
+		writeProcFile(t, fsys, "/proc/1/stat", statLine(10000000000))
+
+		got, err := containerStartedAt(fsys, started)
+		require.NoError(t, err)
+		assert.True(t, started.Add(-5*time.Second).Equal(got), "got %v", got)
+	})
+
+	t.Run("rejects a PID 1 outside this container", func(t *testing.T) {
+		t.Parallel()
+
+		// With the host's or another container's PID namespace, PID 1 is
+		// that namespace's first process, whose start would match the
+		// wrong container.
+		fsys := fstest.MapFS{}
+		writeStartTime(t, fsys)
+		writeMountNamespaces(t, fsys, hostMountNamespace)
+
+		_, err := containerStartedAt(fsys, started)
+		require.ErrorIs(t, err, errInitOutsideContainer)
+	})
+
+	t.Run("rejects a PID 1 it cannot check", func(t *testing.T) {
+		t.Parallel()
+
+		fsys := fstest.MapFS{}
+		writeStartTime(t, fsys)
+		delete(fsys, "proc/1/ns/mnt")
+
+		_, err := containerStartedAt(fsys, started)
+		require.ErrorIs(t, err, fs.ErrNotExist)
+	})
+
+	// malformed holds stat file contents without a readable start time.
+	malformed := []struct {
+		name    string
+		content string
+		wantErr error
+	}{
+		{name: "no command name", content: "1 sh S 0", wantErr: errMalformedProcessStat},
+		{name: "too few fields", content: "1 (sh) S 0 1 1", wantErr: errMalformedProcessStat},
+		{
+			name:    "malformed start ticks",
+			content: "1 (sh) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 later 1234 5",
+			wantErr: errMalformedProcessStat,
+		},
+		{name: "missing", wantErr: fs.ErrNotExist},
+	}
+
+	for _, file := range []string{"/proc/self/stat", "/proc/1/stat"} {
+		for _, tt := range malformed {
+			t.Run(file+" "+tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				fsys := fstest.MapFS{}
+				writeStartTime(t, fsys)
+				delete(fsys, strings.TrimPrefix(file, "/"))
+
+				if tt.content != "" {
+					writeProcFile(t, fsys, file, tt.content)
+				}
+
+				_, err := containerStartedAt(fsys, started)
+				require.ErrorIs(t, err, tt.wantErr)
+			})
+		}
+	}
+}
+
+// TestGetCurrentContainerID_sharedNetworkNamespace verifies how detection
+// treats a mountinfo ID that names a container other than a Watchtower
+// container. A Watchtower that joins another container's network namespace
+// sees that container's hostname, hosts and resolv.conf mounts, so mountinfo
+// names the network container.
+func TestGetCurrentContainerID_sharedNetworkNamespace(t *testing.T) {
+	const vpnID = "1111111111111111111111111111111111111111111111111111111111111111"
+
+	vpn := modelfixture.Container(containerfixture.WithID(vpnID), containerfixture.WithName("/vpn"))
+	self := watchtowerContainer(selfID, "/watchtower", "vpn")
+	orchestrator := watchtowerContainer(orchestratorID, "/watchtower-orchestrator-"+selfID, "vpn",
+		ephemeralOrchestrator())
+	stopped := watchtowerContainer(otherID, "/watchtower-stopped", "vpn",
+		containerfixture.WithContainerState(dockerContainer.State{Status: dockerContainer.StateExited}))
+	pausedJoiner := watchtowerContainer(otherID, "/watchtower-paused", "vpn", paused())
+	// restarting waits to restart, which Docker reports as running too.
+	restarting := watchtowerContainer(otherID, "/watchtower-restarting", "vpn",
+		containerfixture.WithContainerState(dockerContainer.State{
+			Running:    true,
+			Restarting: true,
+			Status:     dockerContainer.StateRestarting,
+		}))
+	oldName := otherOldName()
+	// old is a running Watchtower container that a self-update renamed.
+	old := watchtowerContainer(otherID, oldName, "vpn")
+
+	tests := []struct {
+		name       string
+		inspectErr error
+		// listed holds the Watchtower containers the listing returns.
+		listed  []*container.Container
+		listErr error
+		// startTime makes /proc report when this container started.
+		startTime bool
+		// initOutside places PID 1 outside this container, as with a
+		// shared PID namespace.
+		initOutside bool
+		// cgroupID is the container ID the cgroup file names, empty for none.
+		cgroupID string
+		wantID   container.ContainerID
+		// wantDetected reports whether detection returns the container it
+		// read for wantID.
+		wantDetected bool
+		wantErr      error
+	}{
+		{
+			name:         "the Watchtower container that joins the network container",
+			listed:       []*container.Container{self, watchtowerContainer(otherID, "/watchtower-b", "")},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			// The listing names the network container by its ID when it
+			// cannot inspect it.
+			name:         "a Watchtower container joins by the network container's ID",
+			listed:       []*container.Container{watchtowerContainer(selfID, "/watchtower", vpnID)},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			// A restarted old container is this one when it joins alone.
+			name:         "only an old Watchtower container joins",
+			listed:       []*container.Container{old},
+			wantID:       otherID,
+			wantDetected: true,
+		},
+		{
+			// An old container restarted while its replacement runs must
+			// not take the replacement's ID, or it would never retire.
+			name: "an old Watchtower container restarted beside its replacement",
+			listed: []*container.Container{
+				watchtowerContainer(selfID, "/watchtower", "vpn", startedAt(testProcessStarted.Add(-time.Hour))),
+				watchtowerContainer(otherID, oldName, "vpn", startedAt(testProcessStarted.Add(500*time.Millisecond))),
+			},
+			startTime:    true,
+			wantID:       otherID,
+			wantDetected: true,
+		},
+		{
+			name: "a replacement started beside the old Watchtower container",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, oldName, "vpn", startedAt(testProcessStarted.Add(-time.Hour))),
+				watchtowerContainer(selfID, "/watchtower", "vpn", startedAt(testProcessStarted.Add(500*time.Millisecond))),
+			},
+			startTime:    true,
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			name: "several Watchtower containers told apart by their start",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, "/watchtower-b", "vpn", startedAt(testProcessStarted.Add(-3*time.Second))),
+				watchtowerContainer(selfID, "/watchtower-a", "vpn", startedAt(testProcessStarted.Add(500*time.Millisecond))),
+			},
+			startTime:    true,
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			name: "several Watchtower containers started too close together",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, "/watchtower-b", "vpn", startedAt(testProcessStarted.Add(time.Second))),
+				watchtowerContainer(selfID, "/watchtower-a", "vpn", startedAt(testProcessStarted.Add(500*time.Millisecond))),
+			},
+			startTime: true,
+			wantErr:   errAmbiguousOwnContainer,
+		},
+		{
+			// With the network container's PID namespace too, PID 1 is the
+			// network container's first process, which started with the
+			// other joiner.
+			name: "a joiner started with PID 1 outside this container",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, "/watchtower-b", "vpn", startedAt(testProcessStarted.Add(500*time.Millisecond))),
+				watchtowerContainer(selfID, "/watchtower-a", "vpn", startedAt(testProcessStarted.Add(-time.Hour))),
+			},
+			startTime:   true,
+			initOutside: true,
+			wantErr:     errAmbiguousOwnContainer,
+		},
+		{
+			// An orchestrator from the Watchtower image carries its label and
+			// joins Watchtower's network namespace during a self-update.
+			name:         "an ephemeral orchestrator joins as well",
+			listed:       []*container.Container{self, orchestrator},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			name:         "a paused Watchtower container joins as well",
+			listed:       []*container.Container{self, pausedJoiner},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			name:         "a Watchtower container waiting to restart joins as well",
+			listed:       []*container.Container{self, restarting},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			// The cgroup file is exact, so the containers are not listed.
+			name:     "the cgroup file names this container",
+			cgroupID: selfID,
+			wantID:   selfID,
+		},
+		{
+			// An image without the Watchtower label also reaches the cgroup
+			// check, which then names the container detection already read.
+			name:         "the cgroup file names the container mountinfo names",
+			cgroupID:     vpnID,
+			wantID:       vpnID,
+			wantDetected: true,
+		},
+		{
+			name:         "a stopped Watchtower container joins as well",
+			listed:       []*container.Container{self, stopped},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			// A rename-based self-update keeps the old container running
+			// while its replacement starts.
+			name:         "an old Watchtower container joins as well",
+			listed:       []*container.Container{old, self},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			name:   "no Watchtower container joins, as for an image without the label",
+			listed: []*container.Container{watchtowerContainer(otherID, "/watchtower-b", "")},
+			wantID: vpnID,
+		},
+		{
+			// Every joiner reports the network container's hostname, so
+			// hostname matching cannot tell them apart either and is skipped.
+			name:    "several Watchtower containers join",
+			listed:  []*container.Container{self, watchtowerContainer(otherID, "/watchtower-b", "vpn")},
+			wantErr: errAmbiguousOwnContainer,
+		},
+		{
+			name:       "the network container cannot be inspected",
+			inspectErr: errors.New("daemon unavailable"),
+			wantID:     vpnID,
+		},
+		{
+			name:    "the containers cannot be listed",
+			listErr: errors.New("daemon unavailable"),
+			wantID:  vpnID,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The several-joiners cases must fail without hostname matching,
+			// which would succeed with this HOSTNAME.
+			t.Setenv("HOSTNAME", "vpn-hostname")
+
+			fsys := fstest.MapFS{}
+			writeProcFile(t, fsys, "/proc/self/mountinfo",
+				"36 35 98:0 /var/lib/docker/containers/"+vpnID+"/hostname /etc/hostname rw,relatime - ext4 /dev/sda1 rw\n")
+
+			if tt.startTime {
+				writeStartTime(t, fsys)
+			}
+
+			if tt.initOutside {
+				writeMountNamespaces(t, fsys, hostMountNamespace)
+			}
+
+			if tt.cgroupID != "" {
+				writeProcFile(t, fsys, cgroupFile(), "12:memory:/docker/"+tt.cgroupID+"\n")
+			}
+
+			client := mockContainerClient.NewMockContainerReader(t)
+
+			switch {
+			case tt.inspectErr != nil:
+				client.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, container.ContainerID(vpnID)).
+					Return(nil, tt.inspectErr).Once()
+			case tt.cgroupID != "":
+				client.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, container.ContainerID(vpnID)).
+					Return(vpn, nil).Once()
+			default:
+				client.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, container.ContainerID(vpnID)).
+					Return(vpn, nil).Once()
+				client.EXPECT().ListLabeledContainers(mock.Anything, labels.Watchtower).
+					Return(tt.listed, tt.listErr).Once()
+			}
+
+			id, detected, err := GetCurrentContainerID(newTestLogger(t), t.Context(), fsys, client)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Empty(t, id)
+				assert.Nil(t, detected)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantID, id)
+
+			if tt.wantDetected {
+				require.NotNil(t, detected)
+				assert.Equal(t, tt.wantID, detected.ID())
+			} else {
+				assert.Nil(t, detected, "the network container is not Watchtower's own")
+			}
+		})
+	}
 }
 
 // statErrorFs is a filesystem whose Stat fails with err for every path.
@@ -769,7 +1384,7 @@ func TestGetCurrentContainerID_FailureLogsAtDebug(t *testing.T) {
 
 	log := zerolog.New(&out).Level(zerolog.TraceLevel)
 
-	id, err := GetCurrentContainerID(&log, t.Context(), fstest.MapFS{}, nil)
+	id, _, err := GetCurrentContainerID(&log, t.Context(), fstest.MapFS{}, nil)
 	require.Error(t, err)
 	assert.Empty(t, id)
 	assert.NotContains(t, out.String(), `"level":"error"`)
@@ -838,6 +1453,15 @@ func TestParseContainerIDFromCgroupString_Layouts(t *testing.T) {
 		want   container.ContainerID
 	}{
 		{name: "cgroupfs driver", cgroup: "12:memory:/docker/" + id, want: id},
+		{
+			// Docker running inside a Docker container nests the inner
+			// container's cgroup under the outer one's.
+			name:   "nested Docker",
+			cgroup: "12:memory:/docker/" + strings.Repeat("a", 64) + "/docker/" + id,
+			want:   id,
+		},
+		{name: "a parent cgroup named like a container", cgroup: "12:memory:/docker/" + id + "/app"},
+		{name: "an ID longer than a full ID", cgroup: "12:memory:/docker/" + id + "ab"},
 		{name: "systemd driver on cgroup v1", cgroup: "1:name=systemd:/system.slice/docker-" + id + ".scope", want: id},
 		{name: "systemd driver on cgroup v2", cgroup: "0::/system.slice/docker-" + id + ".scope", want: id},
 		{name: "Podman under systemd", cgroup: "0::/machine.slice/libpod-" + id + ".scope", want: id},

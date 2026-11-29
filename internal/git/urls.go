@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/nicholas-fedor/watchtower/internal/git/provider"
 )
@@ -35,7 +34,7 @@ func (c *Client) applyAuth(req *http.Request, cloneHost string) {
 	if c.opts.Token != "" {
 		scheme := "Bearer"
 
-		kind := provider.ResolveHostKind(cloneHost, c.opts.Hosts)
+		kind := provider.ResolveHostKind(cloneHost)
 		if kind == "" && isGiteaAPIPath(req.URL.Path) {
 			kind = provider.Gitea
 		}
@@ -242,14 +241,14 @@ func repositorySecrets(raw string) []string {
 // credentialHostAllowed reports whether a process credential may be sent to requestHost.
 //
 // Parameters:
-//   - requestHost: Hostname of the outgoing request, port ignored.
-//   - cloneHost: Hostname from the clone URL, port ignored.
+//   - requestHost: Hostname of the outgoing request, without a port.
+//   - cloneHost: Hostname from the clone URL, without a port.
 //
 // Returns:
 //   - bool: True when the hosts match, or the request is api.github.com for github.com.
 func credentialHostAllowed(requestHost, cloneHost string) bool {
-	requestHost = toHostname(requestHost)
-	cloneHost = toHostname(cloneHost)
+	requestHost = provider.Hostname(requestHost)
+	cloneHost = provider.Hostname(cloneHost)
 
 	if requestHost == "" || cloneHost == "" {
 		return false
@@ -262,22 +261,16 @@ func credentialHostAllowed(requestHost, cloneHost string) bool {
 	return cloneHost == "github.com" && requestHost == "api.github.com"
 }
 
-// originOf returns the classified HTTP origin for host.
+// originOf returns the HTTPS origin of host, used as its API origin when no
+// git-host label names one.
 //
 // Parameters:
 //   - host: Hostname, optionally with brackets.
 //
 // Returns:
-//   - url.URL: Stored origin, or https://host.
-func (c *Client) originOf(host string) url.URL {
-	host = toHostname(host)
-	if c != nil && c.origins != nil {
-		if origin, ok := c.origins[host]; ok {
-			return origin
-		}
-	}
-
-	return url.URL{Scheme: "https", Host: httpHost(host)}
+//   - url.URL: https://host.
+func originOf(host string) url.URL {
+	return url.URL{Scheme: "https", Host: httpHost(provider.Hostname(host))}
 }
 
 // httpHost returns hostname, bracketed when it is IPv6.
@@ -295,74 +288,64 @@ func httpHost(hostname string) string {
 	return hostname
 }
 
-// githubAPIAt builds a GitHub REST URL from an explicit API origin.
+// githubAPIAt builds a GitHub REST URL from an API origin.
+//
+// github.com serves its API from api.github.com. Any other origin is a GitHub
+// Enterprise Server, which serves it under /api/v3.
 //
 // Parameters:
 //   - origin: HTTP API origin from a git-host label, or originOf(host).
-//   - host: Clone hostname. github.com always uses api.github.com.
 //   - segments: Path segments after the API root.
 //
 // Returns:
 //   - *url.URL: Absolute API URL.
-func (c *Client) githubAPIAt(origin url.URL, host string, segments ...string) *url.URL {
-	if strings.EqualFold(toHostname(host), "github.com") &&
-		(origin.Host == "" || strings.EqualFold(origin.Hostname(), "github.com")) {
+func githubAPIAt(origin url.URL, segments ...string) *url.URL {
+	if provider.Hostname(origin.Hostname()) == "github.com" {
 		return (&url.URL{Scheme: "https", Host: "api.github.com"}).JoinPath(segments...)
-	}
-
-	if origin.Host == "" {
-		origin = c.originOf(host)
 	}
 
 	return origin.JoinPath(append([]string{"api", "v3"}, segments...)...)
 }
 
-// gitlabAPIAt builds a GitLab REST URL from an explicit API origin.
+// gitlabAPIAt returns the GitLab REST API root for an API origin.
+//
+// Callers append each path segment escaped, because a GitLab project path
+// such as group/app is a single segment.
 //
 // Parameters:
 //   - origin: HTTP API origin from a git-host label, or originOf(host).
-//   - host: Clone hostname, used when origin is empty.
-//   - segments: Path segments after the API root.
 //
 // Returns:
-//   - *url.URL: Absolute API URL.
-func (c *Client) gitlabAPIAt(origin url.URL, host string, segments ...string) *url.URL {
-	if origin.Host == "" {
-		origin = c.originOf(host)
-	}
-
-	return origin.JoinPath(append([]string{"api", "v4"}, segments...)...)
+//   - *url.URL: Absolute API root URL.
+func gitlabAPIAt(origin url.URL) *url.URL {
+	return origin.JoinPath("api", "v4")
 }
 
-// giteaAPIAt builds a Gitea or Forgejo REST URL from an explicit API origin.
+// giteaAPIAt builds a Gitea or Forgejo REST URL from an API origin.
 //
 // Parameters:
 //   - origin: HTTP API origin from a git-host label, or originOf(host).
-//   - host: Clone hostname, used when origin is empty.
 //   - segments: Path segments after the API root.
 //
 // Returns:
 //   - *url.URL: Absolute API URL.
-func (c *Client) giteaAPIAt(origin url.URL, host string, segments ...string) *url.URL {
-	if origin.Host == "" {
-		origin = c.originOf(host)
-	}
-
+func giteaAPIAt(origin url.URL, segments ...string) *url.URL {
 	return origin.JoinPath(append([]string{"api", "v1"}, segments...)...)
 }
 
 // newGitHTTPClient builds an HTTP client for REST probes and API ref checks.
 //
+// The client sets no timeout of its own. Each request ends with its context,
+// which a ref check bounds with the Git timeout.
+//
 // Parameters:
-//   - timeout: Client timeout.
 //   - insecure: When true, skip TLS verification.
 //   - caPEM: Optional PEM CA bundle.
 //
 // Returns:
 //   - *http.Client: Client with optional custom TLS.
-func newGitHTTPClient(timeout time.Duration, insecure bool, caPEM []byte) *http.Client {
+func newGitHTTPClient(insecure bool, caPEM []byte) *http.Client {
 	client := &http.Client{
-		Timeout:       timeout,
 		CheckRedirect: rejectCrossHostRedirect,
 	}
 	if !insecure && len(caPEM) == 0 {
@@ -399,17 +382,6 @@ func newGitHTTPClient(timeout time.Duration, insecure bool, caPEM []byte) *http.
 	client.Transport = transport
 
 	return client
-}
-
-// toHostname lowercases host and strips IPv6 brackets.
-//
-// Parameters:
-//   - host: Hostname or [IPv6] literal.
-//
-// Returns:
-//   - string: Lowercase hostname.
-func toHostname(host string) string {
-	return strings.ToLower(strings.Trim(host, "[]"))
 }
 
 // joinEscaped appends path segments onto base, escaping each segment.

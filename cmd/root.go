@@ -3,13 +3,12 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
-	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -64,114 +63,19 @@ var (
 	// errSupersededInstance ends a Watchtower instance that runs in an old
 	// container, which a newer instance has replaced.
 	errSupersededInstance = errors.New("superseded Watchtower instance")
+	// errOrchestratorFinished ends the ephemeral self-update orchestrator after
+	// its handoff completed.
+	errOrchestratorFinished = errors.New("self-update orchestrator finished")
 	// errUnknownContainerID indicates that Watchtower does not know the ID of
 	// its own container, so it cannot change the container's restart policy.
 	errUnknownContainerID = errors.New("own container ID is not known")
 )
 
-var (
-	// appCfg is the resolved process configuration from settings.Load.
-	//
-	// It is the single source of operational policy for run-once, schedule, and API paths.
-	// Values originate from CLI flags and environment variables registered in internal/settings
-	// and are loaded once at startup, in preRun. preRun then takes the scope from Watchtower's
-	// own scope label when no scope is set.
-	appCfg settings.Config
-
-	// client is the Docker client instance used to interact with container operations in Watchtower.
-	//
-	// It provides an interface for listing, stopping, starting, and managing containers, initialized during
-	// the preRun phase with options derived from appCfg.ClientOptions(), which include the Docker
-	// connection settings.
-	client DockerClient
-
-	// rateLimiter paces every registry request, so image pulls, digest checks,
-	// image age lookups, and release tag lookups share one budget per registry
-	// host. It is created in preRun with client.
-	rateLimiter *ratelimit.Limiter
-
-	// notifier is the notification system instance responsible for sending update status messages to configured channels.
-	//
-	// It is initialized in preRun from appCfg.Notify via notify.NewNotifier, supporting
-	// Shoutrrr URLs and (deprecated) legacy types such as email, Slack, or MSTeams.
-	// A health check and a subcommand leave it unset. Execute closes it before
-	// the process ends.
-	notifier *notify.Notifier
-
-	// currentWatchtowerContainerID stores the current Watchtower container ID.
-	//
-	// It is initialized once in preRun after the client is set up, and used throughout the application
-	// to avoid repeated calls to GetCurrentContainerID. If retrieval fails, it is set to an empty string.
-	currentWatchtowerContainerID container.ContainerID
-
-	// currentWatchtowerContainerUnknown is true when Watchtower runs in a container
-	// whose ID could not be determined. Self-updates are then disabled.
-	currentWatchtowerContainerUnknown bool
-
-	// currentWatchtowerContainer holds the current Watchtower container instance.
-	//
-	// It is initialized in preRun by retrieving the container object using the currentWatchtowerContainerID,
-	// remains nil if retrieval fails or yields an unexpected type, and is used for operations like updating
-	// restart policy, validating restarts, and cleaning up excess instances.
-	currentWatchtowerContainer *container.Container
-
-	// sleepFunc is a function variable for time.Sleep, allowing it to be overridden in tests.
-	//
-	// It is initialized to time.Sleep by default, providing a way to mock sleep behavior during testing
-	// to avoid delays in unit tests or control timing in integration tests.
-	sleepFunc = time.Sleep
-
-	// createSignalContext is a function variable for creating a signal-aware context.
-	//
-	// It wraps signal.NotifyContext to allow overriding in tests for testing signal handling behavior.
-	// The function creates a context that is canceled when the specified signals (SIGINT, SIGTERM) are received.
-	createSignalContext = signal.NotifyContext
-
-	// newClient creates the Docker client, allowing it to be overridden in tests.
-	//
-	// It creates the client with containerClient.NewClient. preRun calls it with
-	// the resolved client options, so tests can substitute a mock client without
-	// a Docker daemon.
-	newClient = func(ctx context.Context, log *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error) {
-		dockerClient, err := containerClient.NewClient(ctx, log, opts)
-		if err != nil {
-			// Return a nil interface, which callers compare with nil, rather
-			// than one holding a nil pointer.
-			return nil, err //nolint:wrapcheck // NewClient's error already names the failed step.
-		}
-
-		return dockerClient, nil
-	}
-
-	// processFs is the filesystem holding the container marker files and the
-	// /proc files that self container ID detection and main process detection
-	// read.
-	//
-	// Tests replace it to control whether Watchtower appears to run in a
-	// container and which container ID it detects.
-	processFs fs.FS = os.DirFS("/")
-
-	// processID returns the ID of the Watchtower process. Tests replace it to
-	// run as the main process of a container.
-	processID = os.Getpid
-
-	// parentProcessID returns the ID of the Watchtower process's parent. Tests
-	// replace it to run under a container's init process.
-	parentProcessID = os.Getppid
-
-	// runUpdatesWithNotifications is a function variable for performing container updates and sending notifications.
-	//
-	// It is initialized inside runMain with a closure that executes update.RunUpdatesWithNotifications,
-	// allowing it to be overridden in tests to mock the update process. It takes a context, filter, and update params,
-	// and returns a metric summarizing the update session.
-	runUpdatesWithNotifications func(context.Context, filters.Filter, updateParams.Params) *metrics.Metric
-
-	// rootCmd represents the root command for the Watchtower CLI, serving as the entry point for all subcommands.
-	//
-	// It defines the base usage string and the short and long descriptions. Execute assigns its lifecycle hooks
-	// (PreRunE and RunE).
-	rootCmd = NewRootCommand()
-)
+// rootCmd represents the root command for the Watchtower CLI, serving as the entry point for all subcommands.
+//
+// It defines the base usage string and the short and long descriptions. Execute assigns its lifecycle hooks
+// (PreRunE and RunE).
+var rootCmd = NewRootCommand()
 
 // DockerClient is what the commands need from the Docker client. It covers what
 // the update session, the HTTP API and the self-update handoff use. It also
@@ -189,16 +93,49 @@ type DockerClient interface {
 	GetCurrentWatchtowerContainer(ctx context.Context, containerID container.ContainerID) (*container.Container, error)
 }
 
-// process holds composition-root dependencies for a single CLI invocation.
+// process holds the state of a single CLI invocation.
 //
 // The logger is constructed in main and reconfigured in preRun after flags are
-// parsed. It is never stored as a package-level global.
+// parsed. Execute sets the functions and the filesystem that connect the
+// process to its host. Tests replace them.
+// preRun sets the rest, and run and the exit paths read it.
 type process struct {
 	// log is the process logger.
 	log *zerolog.Logger
+	// newClient creates the Docker client from the client options.
+	newClient func(ctx context.Context, log *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error)
+	// fsys holds the container marker files and the /proc files that self
+	// container ID detection and main process detection read.
+	fsys fs.FS
+	// sleep pauses the process for the given duration.
+	sleep func(d time.Duration)
+	// pid returns the ID of the Watchtower process.
+	pid func() int
+	// ppid returns the ID of the Watchtower process's parent.
+	ppid func() int
 	// clientErr is the error from creating the Docker client at startup. An
 	// exit reports it instead of waiting for the daemon again.
 	clientErr error
+	// client is the Docker client, created in preRun from the configuration's
+	// client options.
+	client DockerClient
+	// rateLimiter paces every registry request, so image pulls, digest checks,
+	// image age lookups and release tag lookups share one budget per registry
+	// host. preRun creates it with the client.
+	rateLimiter *ratelimit.Limiter
+	// notifier sends notifications. preRun creates it from the notification
+	// settings. A health check and a subcommand leave it unset. The exit path
+	// closes it before the process ends.
+	notifier *notify.Notifier
+	// currentContainer is Watchtower's own container. It is nil when the
+	// container could not be found or inspected.
+	currentContainer *container.Container
+	// currentContainerID is the ID of Watchtower's own container. It is empty
+	// when the ID could not be detected.
+	currentContainerID container.ContainerID
+	// cfg is the configuration preRun loads once. preRun then takes the scope
+	// from Watchtower's own scope label when no scope is set.
+	cfg settings.Config
 }
 
 // exitError is an error that ends the process. Execute reports it and exits
@@ -208,9 +145,11 @@ type exitError struct {
 	err error
 	// msg is the static message Execute logs at fatal level with the cause.
 	// Execute logs nothing when it is empty, since the failure was already
-	// logged.
+	// logged. The code that logged it has also decided whether to disable
+	// restarts.
 	msg string
-	// code is the process exit code for a failure that was already reported.
+	// code is the process exit code when msg is empty. An exit with a message
+	// always uses code 1.
 	code int
 }
 
@@ -252,8 +191,8 @@ func init() {
 // It establishes the base usage string ("watchtower"), a short description summarizing its purpose,
 // and a long description with additional context and a project URL.
 //
-// PreRunE and RunE are wired in Execute with a logger-capturing process instance so the
-// composition root can pass *zerolog.Logger without a package-level global.
+// Execute wires PreRunE and RunE to the process that holds the invocation's
+// logger and state.
 //
 // Returns:
 //   - *cobra.Command: A pointer to the fully configured root command, ready for flag registration and execution.
@@ -273,14 +212,24 @@ func NewRootCommand() *cobra.Command {
 // interface between the CLI and the operating system.
 //
 // Parameters:
+//   - ctx: The process context, which a stop signal cancels. The commands read it from
+//     their own context.
 //   - log: Process logger from main (reconfigured in preRun from --log-format / --log-level).
-func Execute(log *zerolog.Logger) {
-	proc := &process{log: log}
+func Execute(ctx context.Context, log *zerolog.Logger) {
+	proc := &process{
+		log:       log,
+		newClient: newDockerClient,
+		fsys:      os.DirFS("/"),
+		sleep:     time.Sleep,
+		pid:       os.Getpid,
+		ppid:      os.Getppid,
+	}
 	rootCmd.PreRunE = proc.preRun
 	rootCmd.RunE = proc.run
 	notifyUpgradeCmd.RunE = proc.runNotifyUpgrade
 
-	proc.exit(rootCmd.ExecuteC())
+	cmd, err := rootCmd.ExecuteContextC(ctx)
+	proc.exit(ctx, cmd, err)
 }
 
 // exit closes the notifier and ends the process when a command returns an
@@ -292,6 +241,11 @@ func Execute(log *zerolog.Logger) {
 // Because a root command failure would happen again on every start,
 // Watchtower's restarts are disabled before that line is logged.
 //
+// A command that a stop signal ended exits with code 0, as a run does when a
+// stop ends it. Its error is logged only at debug, and its restarts are left
+// alone. An error that does not come from the stop is reported as above, even
+// when a stop signal arrives at the same time.
+//
 // Closing the notifier sends every line it still holds, the fatal line
 // included. Lines logged after the close are dropped, such as those of an HTTP
 // API request that outlasts its 5-second shutdown grace period. A startup that
@@ -300,15 +254,19 @@ func Execute(log *zerolog.Logger) {
 // A command that succeeds returns after the close.
 //
 // Parameters:
+//   - ctx: The process context, which a stop signal cancels.
 //   - cmd: The command that ran.
 //   - err: The error the command returned.
-func (p *process) exit(cmd *cobra.Command, err error) {
+func (p *process) exit(ctx context.Context, cmd *cobra.Command, err error) {
 	code := 0
 
 	exitErr, ok := errors.AsType[*exitError](err)
 
 	switch {
 	case err == nil:
+	case stoppedBy(ctx, err):
+		// The error follows from the stop, so it is not reported as a failure.
+		p.log.Debug().Err(err).Msg("Stopped by a signal")
 	case ok && exitErr.msg == "":
 		code = exitErr.code
 		if code != 0 {
@@ -322,7 +280,7 @@ func (p *process) exit(cmd *cobra.Command, err error) {
 			msg, cause = exitErr.msg, exitErr.err
 		}
 
-		p.disableRestartsBeforeExit(cmd)
+		p.disableRestartsBeforeExit(ctx, cmd)
 
 		// Fatal would exit inside Msg, before the notifier could send the line.
 		p.log.WithLevel(zerolog.FatalLevel).Err(cause).Msg(msg)
@@ -330,13 +288,54 @@ func (p *process) exit(cmd *cobra.Command, err error) {
 		code = 1
 	}
 
-	if notifier != nil {
-		notifier.Close()
+	if p.notifier != nil {
+		p.notifier.Close()
 	}
 
 	if err != nil {
 		os.Exit(code)
 	}
+}
+
+// stoppedBy reports whether err comes from a stop signal that canceled ctx.
+//
+// Docker calls fail with [context.Canceled] once ctx is canceled. Watchtower's
+// own steps wrap the cause of the cancellation, which names the signal.
+//
+// Parameters:
+//   - ctx: The process context, which a stop signal cancels.
+//   - err: The error to classify.
+//
+// Returns:
+//   - bool: True when ctx is canceled and err comes from that cancellation.
+func stoppedBy(ctx context.Context, err error) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.Cause(ctx))
+}
+
+// newDockerClient creates the Docker client with the given options.
+//
+// A failure returns a nil interface rather than one holding a nil pointer,
+// since preRun and the exit path compare the client with nil.
+//
+// Parameters:
+//   - ctx: Bounds the wait for the Docker daemon.
+//   - log: Logger for the client.
+//   - opts: The resolved client options.
+//
+// Returns:
+//   - DockerClient: The client when it is created and nil otherwise.
+//   - error: Non-nil when the client cannot be created.
+func newDockerClient(ctx context.Context, log *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error) {
+	dockerClient, err := containerClient.NewClient(ctx, log, opts)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // NewClient's error already names the failed step.
+	}
+
+	return dockerClient, nil
 }
 
 // preRun prepares the environment and configuration before the main command execution begins.
@@ -366,32 +365,35 @@ func (p *process) preRun(cmd *cobra.Command, args []string) error {
 	cmd.SilenceErrors = true
 	cmd.SilenceUsage = true
 
+	// A stop signal cancels ctx, which ends the startup steps that wait.
+	ctx := cmd.Context()
+
 	var err error
 
-	appCfg, p.log, err = settings.Load(p.log, cmd, args)
+	p.cfg, p.log, err = settings.Load(p.log, cmd, args)
 	if err != nil {
 		return &exitError{err: err, msg: "Failed to load configuration", code: 1}
 	}
 
 	// The build tools that Compose rebuilds start read the Docker connection from the process
 	// environment.
-	err = composeApply.ExportConnection(appCfg.Docker)
+	err = composeApply.ExportConnection(p.cfg.Docker)
 	if err != nil {
 		return &exitError{err: err, msg: "Failed to configure Docker environment", code: 1}
 	}
 
 	p.log.Debug().
-		Str("scheduleSpec", appCfg.Schedule.Spec).
+		Str("scheduleSpec", p.cfg.Schedule.Spec).
 		Msg("Retrieved cron schedule specification from configuration")
 
 	// Initialize the Docker client from the resolved ClientOptions projection,
 	// with the rate limiter that update sessions also use for release tag lookups.
-	rateLimiter = ratelimit.New()
+	p.rateLimiter = ratelimit.New()
 
-	clientOpts := appCfg.ClientOptions()
-	clientOpts.RateLimiter = rateLimiter
+	clientOpts := p.cfg.ClientOptions()
+	clientOpts.RateLimiter = p.rateLimiter
 
-	client, err = newClient(context.Background(), p.log, clientOpts)
+	p.client, err = p.newClient(ctx, p.log, clientOpts)
 	if err != nil {
 		p.clientErr = err
 
@@ -400,33 +402,35 @@ func (p *process) preRun(cmd *cobra.Command, args []string) error {
 
 	// Check for orchestrator mode early. This is an internal mode where Watchtower
 	// runs as a one-shot orchestrator for self-update.
-	if appCfg.Mode.SelfUpdateOrchestrator {
+	if p.cfg.Mode.SelfUpdateOrchestrator {
 		p.log.Info().Msg("Running in ephemeral self-update orchestrator mode")
 
-		selfupdate.RunOrchestrator(p.log, context.Background(), client)
+		// The orchestrator's container is removed when it exits, so its
+		// restart policy is left alone.
+		err = selfupdate.RunOrchestrator(p.log, ctx, p.client)
+		if err != nil {
+			return &exitError{err: err, msg: "", code: 1}
+		}
 
-		_ = p.detectCurrentContainerID()
-		p.disableRestarts()
-
-		p.log.Fatal().
-			Str("flag", "self-update-orchestrator").
-			Msg("RunOrchestrator returned unexpectedly. Exiting to prevent unintended execution")
+		return &exitError{err: errOrchestratorFinished, msg: "", code: 0}
 	}
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		containerLookupTimeout,
-	)
+	lookupCtx, cancel := context.WithTimeout(ctx, containerLookupTimeout)
 	defer cancel()
 
 	// Retrieve and store the current container ID for use throughout the application.
 	var detectErr, inspectErr error
 
-	currentWatchtowerContainerID, detectErr = containerClient.GetCurrentContainerID(p.log, ctx, processFs, client)
+	p.currentContainerID, p.currentContainer, detectErr = containerClient.GetCurrentContainerID(
+		p.log,
+		lookupCtx,
+		p.fsys,
+		p.client,
+	)
 	if detectErr != nil {
 		p.log.Debug().Err(detectErr).Msg("Failed to get current container ID")
 
-		currentWatchtowerContainerID = ""
+		p.currentContainerID = ""
 	}
 
 	// Retrieve the current Watchtower container.
@@ -438,32 +442,34 @@ func (p *process) preRun(cmd *cobra.Command, args []string) error {
 	// failed detection.
 	//
 	// Another failed inspect keeps the detected ID, so the checks that tell
-	// Watchtower apart from other instances still work.
-	if currentWatchtowerContainerID != "" {
+	// Watchtower apart from other instances still work. A container that
+	// detection already read is not inspected again.
+	if p.currentContainerID != "" && p.currentContainer == nil {
 		// A health check uses none of the container's data, so its inspect
 		// shares the lookup's timeout instead of waiting for every retry.
-		inspectCtx := context.Background()
-		if appCfg.Mode.HealthCheck {
-			inspectCtx = ctx
+		inspectCtx := ctx
+		if p.cfg.Mode.HealthCheck {
+			inspectCtx = lookupCtx
 		}
 
-		currentWatchtowerContainer, inspectErr = client.GetCurrentWatchtowerContainer(
+		p.currentContainer, inspectErr = p.client.GetCurrentWatchtowerContainer(
 			inspectCtx,
-			currentWatchtowerContainerID,
+			p.currentContainerID,
 		)
 		if cerrdefs.IsNotFound(inspectErr) {
 			detectErr, inspectErr = inspectErr, nil
-			currentWatchtowerContainerID = ""
+			p.currentContainerID = ""
 		}
 	}
 
-	// Without its own ID, Watchtower cannot tell itself apart from other instances.
-	// A host binary has no container ID, so only a containerized run is unknown.
-	currentWatchtowerContainerUnknown = currentWatchtowerContainerID == "" &&
-		containerClient.InContainer(processFs)
+	// A stop during the lookup ends startup before the failures it caused are
+	// reported. An inspect failure the stop did not cause is still reported.
+	if ctx.Err() != nil && (inspectErr == nil || stoppedBy(ctx, inspectErr)) {
+		return fmt.Errorf("look up own container: %w", context.Cause(ctx))
+	}
 
-	if !appCfg.Mode.HealthCheck && container.IsSuperseded(currentWatchtowerContainer) {
-		return p.retire()
+	if !p.cfg.Mode.HealthCheck && container.IsSuperseded(p.currentContainer) {
+		return p.retire(ctx)
 	}
 
 	err = p.setUpNotifications()
@@ -471,28 +477,31 @@ func (p *process) preRun(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	err = p.resolveScope(inspectErr)
+	err = p.resolveScope(ctx, inspectErr)
 	if err != nil {
 		return err
 	}
 
-	if currentWatchtowerContainerUnknown {
+	if p.currentContainerUnknown() {
 		p.log.Warn().Err(detectErr).Msg(logging.SelfUnidentified)
 	} else if inspectErr != nil {
 		p.log.Warn().Err(inspectErr).Msg(logging.SelfUninspected)
 	}
 
 	// Log deprecated notification configuration options, if set.
-	notify.LogLegacyDeprecationWarnings(p.log, appCfg.Notify.LegacyTypes)
+	notify.LogLegacyDeprecationWarnings(p.log, p.cfg.Notify.LegacyTypes)
 
 	return nil
 }
 
 // retire retires Watchtower's container after a self-update replaced it.
 //
+// Parameters:
+//   - ctx: The process context, which a stop signal cancels.
+//
 // Returns:
 //   - error: An [exitError] with exit code 0.
-func (p *process) retire() error {
+func (p *process) retire(ctx context.Context) error {
 	// Notifications are set up first, so the recovery is notified.
 	err := p.setUpNotifications()
 	if err != nil {
@@ -501,10 +510,10 @@ func (p *process) retire() error {
 
 	// Startup retires before it settles the scope, so the scope is worked out
 	// here from the configuration and the old container's scope label.
-	label, _ := currentWatchtowerContainer.Scope()
-	scope := appCfg.Filter.ScopeWithLabel(label)
+	label, _ := p.currentContainer.Scope()
+	scope := p.cfg.Filter.ScopeWithLabel(label)
 
-	selfupdate.RetireOldInstance(p.log, context.Background(), client, currentWatchtowerContainer, scope, restartPolicyTimeout)
+	selfupdate.RetireOldInstance(p.log, ctx, p.client, p.currentContainer, scope, restartPolicyTimeout)
 
 	return &exitError{err: errSupersededInstance, msg: "", code: 0}
 }
@@ -519,18 +528,18 @@ func (p *process) retire() error {
 // Returns:
 //   - error: An [exitError] when the notifier cannot be created.
 func (p *process) setUpNotifications() error {
-	if appCfg.Mode.HealthCheck {
+	if p.cfg.Mode.HealthCheck {
 		return nil
 	}
 
 	var err error
 
-	notifier, err = notify.NewNotifier(p.log, appCfg.Notify)
+	p.notifier, err = notify.NewNotifier(p.log, p.cfg.Notify)
 	if err != nil {
 		return &exitError{err: err, msg: "Failed to initialize notifications", code: 1}
 	}
 
-	notifier.RegisterHook(p.log)
+	p.notifier.RegisterHook(p.log)
 
 	return nil
 }
@@ -545,36 +554,37 @@ func (p *process) setUpNotifications() error {
 // runs no updates, so it continues.
 //
 // Parameters:
+//   - ctx: The process context, which a stop signal cancels.
 //   - inspectErr: The error from inspecting Watchtower's own container. It is
 //     nil when the inspect succeeded.
 //
 // Returns:
 //   - error: An [exitError] when the scope label cannot be read or the filter
 //     cannot be built.
-func (p *process) resolveScope(inspectErr error) error {
-	if inspectErr != nil && appCfg.Filter.Scope == "" && !appCfg.Mode.HealthCheck {
+func (p *process) resolveScope(ctx context.Context, inspectErr error) error {
+	if inspectErr != nil && p.cfg.Filter.Scope == "" && !p.cfg.Mode.HealthCheck {
 		// Disable restarts first, so the runtime does not start Watchtower again.
-		p.disableRestarts()
+		p.disableRestarts(ctx)
 		p.log.Error().Err(inspectErr).Msg(logging.ScopeLabelUnreadable)
 
 		return &exitError{err: inspectErr, msg: "", code: 1}
 	}
 
 	var label string
-	if currentWatchtowerContainer != nil {
-		label, _ = currentWatchtowerContainer.Scope()
+	if p.currentContainer != nil {
+		label, _ = p.currentContainer.Scope()
 	}
 
-	scoped, err := appCfg.Filter.WithLabelScope(p.log, label)
+	scoped, err := p.cfg.Filter.WithLabelScope(p.log, label)
 	if err != nil {
 		return &exitError{err: err, msg: "Failed to build container filter", code: 1}
 	}
 
-	appCfg.Filter = scoped
+	p.cfg.Filter = scoped
 
-	if appCfg.Filter.Scope != "" {
+	if p.cfg.Filter.Scope != "" {
 		p.log.Debug().
-			Str("scope", appCfg.Filter.Scope).
+			Str("scope", p.cfg.Filter.Scope).
 			Msg("Resolved operational scope")
 	}
 
@@ -584,18 +594,19 @@ func (p *process) resolveScope(inspectErr error) error {
 // run executes the main Watchtower logic based on parsed command-line flags.
 //
 // It uses the configuration preRun prepared. A health check exits early. Otherwise run builds
-// the RunConfig from appCfg and hands it to runMain for core execution.
+// the RunConfig from the configuration and hands it to runMain for core execution.
 //
 // Parameters:
-//   - _: The cobra.Command instance being executed, whose settings preRun already loaded.
+//   - cmd: The cobra.Command instance being executed, whose settings preRun already loaded.
+//     Its context is the process context, which a stop signal cancels.
 //   - _: Positional arguments, which preRun already loaded as container names.
 //
 // Returns:
 //   - error: An [exitError] when Watchtower cannot continue or its run failed.
-func (p *process) run(_ *cobra.Command, _ []string) error {
-	if appCfg.Mode.HealthCheck {
-		if isContainerMainProcess() {
-			sleepFunc(1 * time.Second)
+func (p *process) run(cmd *cobra.Command, _ []string) error {
+	if p.cfg.Mode.HealthCheck {
+		if p.isContainerMainProcess() {
+			p.sleep(1 * time.Second)
 
 			return &exitError{
 				err:  nil,
@@ -607,18 +618,18 @@ func (p *process) run(_ *cobra.Command, _ []string) error {
 		return nil
 	}
 
-	cfg, err := appCfg.BuildRunConfig()
+	runCfg, err := p.cfg.BuildRunConfig()
 	if err != nil {
 		return &exitError{err: err, msg: logging.RunConfigurationFailed, code: 1}
 	}
 
 	// Warn if HTTP API configuration options are set without an endpoint enabled.
-	if !settings.HTTPAPIEndpointsEnabled(cfg) && settings.AnyHTTPAPIConfig(cfg) {
+	if !settings.HTTPAPIEndpointsEnabled(runCfg) && settings.AnyHTTPAPIConfig(runCfg) {
 		p.log.Warn().
 			Msg("HTTP API configuration options are set, but no endpoints are enabled.")
 	}
 
-	return p.runMain(cfg)
+	return p.runMain(cmd.Context(), runCfg)
 }
 
 // runMain contains the core Watchtower logic after early exits are handled.
@@ -626,75 +637,57 @@ func (p *process) run(_ *cobra.Command, _ []string) error {
 // It validates rolling-restart compatibility, performs one-time updates when run-once is set,
 // cleans up excess Watchtower instances, sets up the HTTP API when endpoints are enabled,
 // and schedules periodic updates while managing context and concurrency for graceful shutdown.
-// Update policy is taken from appCfg.UpdateParams so run-once, schedule, and API paths share
+// Update policy is taken from the configuration's UpdateParams so run-once, schedule, and API paths share
 // a complete [updateParams.Params] snapshot.
 //
 // Parameters:
-//   - cfg: The RunConfig struct containing filter, API, and mode parameters for this execution.
+//   - processCtx: The process context, which a stop signal cancels.
+//   - runCfg: The RunConfig struct containing filter, API, and mode parameters for this execution.
 //
 // Returns:
 //   - error: An [exitError] for a failure that was already logged.
-func (p *process) runMain(cfg settings.RunConfig) error {
+func (p *process) runMain(processCtx context.Context, runCfg settings.RunConfig) error {
 	// Log the container names being processed for debugging visibility.
 	p.log.Debug().
-		Strs("container_names", cfg.Names).
+		Strs("container_names", runCfg.Names).
 		Msg("Processing specified containers")
-
-	// Give a self-updated instance a moment before it lists its predecessors.
-	awaitDockerClient(p.log)
 
 	// Initialize the event broadcaster for SSE subscribers.
 	// Declared before runUpdatesWithNotifications so the closure can capture it.
 	eventsBroadcaster := events.NewBroadcaster()
 
-	// runUpdatesWithNotifications performs container updates and sends notifications about the results.
-	//
-	// It executes the update action with configured parameters, batches notifications, and returns a metric
-	// summarizing the session for monitoring purposes, ensuring users are informed of update outcomes.
-	//
-	// Parameters:
-	//   - ctx: Context for cancellation and timeouts.
-	//   - filter: The filters.Filter determining which containers are targeted for updates.
-	//   - params: The updateParams.Params struct containing update configuration parameters.
-	//
-	// Returns:
-	//   - *metrics.Metric: A pointer to a metric object summarizing the update session (scanned, updated, failed counts).
 	gitClient := git.New(p.log, git.Options{
-		Token:           appCfg.Git.Token,
-		Username:        appCfg.Git.Username,
-		Password:        appCfg.Git.Password,
-		SSHKeyPath:      appCfg.Git.SSHKeyPath,
-		SSHKnownHosts:   appCfg.Git.SSHKnownHosts,
-		Timeout:         appCfg.Git.Timeout,
-		CABundle:        appCfg.Git.CABundle,
-		InsecureSkipTLS: appCfg.Git.InsecureSkipTLS,
+		Token:           p.cfg.Git.Token,
+		Username:        p.cfg.Git.Username,
+		Password:        p.cfg.Git.Password,
+		SSHKeyPath:      p.cfg.Git.SSHKeyPath,
+		SSHKnownHosts:   p.cfg.Git.SSHKnownHosts,
+		Timeout:         p.cfg.Git.Timeout,
+		CABundle:        p.cfg.Git.CABundle,
+		InsecureSkipTLS: p.cfg.Git.InsecureSkipTLS,
 	})
 
-	ctx, stop := createSignalContext(
-		context.Background(),
-		os.Interrupt,
-		syscall.SIGTERM,
-	)
+	// An old instance stops its own run through stop, as a signal stops the process.
+	ctx, stop := context.WithCancel(processCtx)
 	defer stop()
 
-	runUpdatesWithNotifications = func(ctx context.Context, filter filters.Filter, params updateParams.Params) *metrics.Metric {
+	// runUpdatesWithNotifications runs one update session for run-once, the
+	// scheduler and the HTTP API, and returns its metric. A nil filter keeps
+	// the one in params. The session notifies its outcome and publishes events.
+	runUpdatesWithNotifications := func(ctx context.Context, filter filters.Filter, params updateParams.Params) *metrics.Metric {
 		runParams := params
 		if filter != nil {
 			runParams.Filter = filter
 		}
 
-		if runParams.CurrentContainerID == "" {
-			runParams.CurrentContainerID = currentWatchtowerContainerID
-		}
-
 		return update.RunUpdatesWithNotifications(ctx, update.RunUpdatesWithNotificationsParams{
 			Logger:                       p.log,
-			Client:                       client,
+			Client:                       p.client,
 			GitClient:                    gitClient,
-			RateLimiter:                  rateLimiter,
-			Notifier:                     notifier,
-			NotificationSplitByContainer: appCfg.Notify.SplitByContainer,
-			NotificationReport:           appCfg.Notify.Report,
+			RateLimiter:                  p.rateLimiter,
+			Notifier:                     p.notifier,
+			NotificationSplitByContainer: p.cfg.Notify.SplitByContainer,
+			NotificationReport:           p.cfg.Notify.Report,
 			EventBroadcaster:             eventsBroadcaster,
 			Update:                       runParams,
 			// Stop the process, as a signal would, when this is an old instance.
@@ -704,16 +697,16 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 
 	// If rolling restarts are enabled, validate that the containers being monitored for
 	// updates do not have linked dependencies.
-	if appCfg.Update.RollingRestart {
+	if p.cfg.Update.RollingRestart {
 		err := update.ValidateRollingRestartDependencies(
 			p.log,
 			ctx,
-			client,
-			cfg.Filter,
-			appCfg.Update.UseComposeDependsOn,
+			p.client,
+			runCfg.Filter,
+			p.cfg.Update.UseComposeDependsOn,
 		)
 		if err != nil {
-			p.disableRestarts()
+			p.disableRestarts(processCtx)
 			p.log.Error().Err(err).Msg(logging.RollingRestartValidationFailed)
 
 			return &exitError{err: err, msg: "", code: 1}
@@ -724,31 +717,32 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 	// updates never run at the same time.
 	updateLock := schedule.NewUpdateLock()
 
-	baseParams := appCfg.UpdateParams(settings.RunOverrides{
-		Filter:             cfg.Filter,
-		SkipSelfUpdate:     currentWatchtowerContainerUnknown,
-		CurrentContainerID: currentWatchtowerContainerID,
+	baseParams := p.cfg.UpdateParams(settings.RunOverrides{
+		Filter:             runCfg.Filter,
+		SkipSelfUpdate:     p.currentContainerUnknown(),
+		CurrentContainerID: p.currentContainerID,
 	})
 
+	// Startup messaging snapshot for run-once, the scheduler and the HTTP API.
+	// Sched and UpdateOnStart are filled by the schedule or API callers.
+	startupBase := p.cfg.StartupParams(runCfg)
+	startupBase.Filtering = runCfg.FilterDesc
+	startupBase.Scope = p.cfg.Filter.Scope
+	startupBase.Client = p.client
+	startupBase.Notifier = p.notifier
+	startupBase.Version = meta.Version
+	startupBase.Logger = p.log
+
 	// Handle one-time update mode, executing updates and registering metrics.
-	if cfg.RunOnce {
-		// Write startup message from resolved config (no CLI flag reads).
-		startup := appCfg.StartupParams(cfg)
-		startup.Sched = time.Time{}
-		startup.Filtering = cfg.FilterDesc
-		startup.Scope = appCfg.Filter.Scope
-		startup.Client = client
-		startup.Notifier = notifier
-		startup.Version = meta.Version
-		startup.Logger = p.log
-		logging.WriteStartupMessage(ctx, startup)
+	if runCfg.RunOnce {
+		logging.WriteStartupMessage(ctx, startupBase)
 
 		params := baseParams
 		params.RunOnce = true
 
-		metric := runUpdatesWithNotifications(ctx, cfg.Filter, params)
+		metric := runUpdatesWithNotifications(ctx, runCfg.Filter, params)
 		metrics.Default().RegisterScan(metric)
-		p.disableRestarts()
+		p.disableRestarts(processCtx)
 
 		return nil
 	}
@@ -757,11 +751,11 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 	totalRemovedInstances, err := cleanup.RemoveExcessWatchtowerInstances(
 		p.log,
 		ctx,
-		client,
-		appCfg.Update.Cleanup,
-		appCfg.Filter.Scope,
+		p.client,
+		p.cfg.Update.Cleanup,
+		p.cfg.Filter.Scope,
 		nil, // Remove the images of stopped instances right away.
-		currentWatchtowerContainer,
+		p.currentContainer,
 	)
 	if err != nil {
 		// Cleanup failure is non-fatal — log a warning and continue.
@@ -774,7 +768,7 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 	}
 
 	// Remove ephemeral orchestrators that a crash or failed start left behind.
-	removedOrchestratorCount, orchestratorErr := cleanup.RemoveOrphanedOrchestrators(p.log, ctx, client)
+	removedOrchestratorCount, orchestratorErr := cleanup.RemoveOrphanedOrchestrators(p.log, ctx, p.client)
 	if orchestratorErr != nil {
 		p.log.Warn().
 			Err(orchestratorErr).
@@ -792,9 +786,9 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 	// Perform this check here rather than inside SetupAndStartAPI so the
 	// published port warning always appears, even when no HTTP API endpoints
 	// are enabled and SetupAndStartAPI returns early.
-	selfUpdateBlock := selfupdate.Blocked(currentWatchtowerContainer,
-		currentWatchtowerContainerID,
-		appCfg.Update.EphemeralSelfUpdate,
+	selfUpdateBlock := selfupdate.Blocked(p.currentContainer,
+		p.currentContainerID,
+		p.cfg.Update.EphemeralSelfUpdate,
 	)
 	if selfUpdateBlock == selfupdate.BlockedByPublishedPorts {
 		p.log.Warn().Msg("Published port detected - self-updates disabled.")
@@ -806,16 +800,6 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 		sharedBase.SkipSelfUpdate = true
 	}
 
-	// Startup messaging snapshot. Sched and UpdateOnStart are filled by schedule or API
-	// callers. Populate the rest here so scheduling does not re-derive them from scalar deps.
-	startupBase := appCfg.StartupParams(cfg)
-	startupBase.Filtering = cfg.FilterDesc
-	startupBase.Scope = appCfg.Filter.Scope
-	startupBase.Client = client
-	startupBase.Notifier = notifier
-	startupBase.Version = meta.Version
-	startupBase.Logger = p.log
-
 	// API request/auth logs must not fan into notification hooks.
 	apiLog := p.log.With().Str("notify", "no").Logger()
 
@@ -823,41 +807,41 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 		ctx,
 		routes.Options{
 			Logger:                      &apiLog,
-			Host:                        cfg.APIHost,
-			Port:                        cfg.APIPort,
-			Token:                       cfg.APIToken,
-			EventsToken:                 cfg.APIEventsToken,
-			RateLimit:                   cfg.APIRateLimit,
-			EnableCheckAPI:              cfg.EnableCheckAPI,
-			EnableConfigAPI:             cfg.EnableConfigAPI,
-			EnableContainersAPI:         cfg.EnableContainersAPI,
-			EnableEventsAPI:             cfg.EnableEventsAPI,
-			EnableHealthAPI:             cfg.EnableHealthAPI,
-			EnableHistoryAPI:            cfg.EnableHistoryAPI,
-			EnableImagesAPI:             cfg.EnableImagesAPI,
-			EnableMetricsAPI:            cfg.EnableMetricsAPI,
-			EnableSwaggerAPI:            cfg.EnableSwaggerAPI,
-			EnableUpdateAPI:             cfg.EnableUpdateAPI,
-			CheckTimeout:                cfg.CheckAPITimeout,
-			UpdateTimeout:               cfg.UpdateAPITimeout,
-			TLSCertPath:                 cfg.TLSCertPath,
-			TLSKeyPath:                  cfg.TLSKeyPath,
-			CORSAllowedOrigins:          cfg.CORSAllowedOrigins,
-			TrustedProxies:              cfg.TrustedProxies,
-			ProxyHeader:                 cfg.ProxyHeader,
-			UnblockHTTPAPI:              cfg.UnblockHTTPAPI,
-			NoStartupMessage:            cfg.NoStartupMessage,
-			Filter:                      cfg.Filter,
-			FilterDesc:                  cfg.FilterDesc,
+			Host:                        runCfg.APIHost,
+			Port:                        runCfg.APIPort,
+			Token:                       runCfg.APIToken,
+			EventsToken:                 runCfg.APIEventsToken,
+			RateLimit:                   runCfg.APIRateLimit,
+			EnableCheckAPI:              runCfg.EnableCheckAPI,
+			EnableConfigAPI:             runCfg.EnableConfigAPI,
+			EnableContainersAPI:         runCfg.EnableContainersAPI,
+			EnableEventsAPI:             runCfg.EnableEventsAPI,
+			EnableHealthAPI:             runCfg.EnableHealthAPI,
+			EnableHistoryAPI:            runCfg.EnableHistoryAPI,
+			EnableImagesAPI:             runCfg.EnableImagesAPI,
+			EnableMetricsAPI:            runCfg.EnableMetricsAPI,
+			EnableSwaggerAPI:            runCfg.EnableSwaggerAPI,
+			EnableUpdateAPI:             runCfg.EnableUpdateAPI,
+			CheckTimeout:                runCfg.CheckAPITimeout,
+			UpdateTimeout:               runCfg.UpdateAPITimeout,
+			TLSCertPath:                 runCfg.TLSCertPath,
+			TLSKeyPath:                  runCfg.TLSKeyPath,
+			CORSAllowedOrigins:          runCfg.CORSAllowedOrigins,
+			TrustedProxies:              runCfg.TrustedProxies,
+			ProxyHeader:                 runCfg.ProxyHeader,
+			UnblockHTTPAPI:              runCfg.UnblockHTTPAPI,
+			NoStartupMessage:            runCfg.NoStartupMessage,
+			Filter:                      runCfg.Filter,
+			FilterDesc:                  runCfg.FilterDesc,
 			UpdateLock:                  updateLock,
 			BaseParams:                  sharedBase,
-			IncludeStopped:              appCfg.Client.IncludeStopped,
-			IncludeRestarting:           appCfg.Client.IncludeRestarting,
-			LabelEnable:                 appCfg.Filter.LabelEnable,
-			Client:                      client,
+			IncludeStopped:              p.cfg.Client.IncludeStopped,
+			IncludeRestarting:           p.cfg.Client.IncludeRestarting,
+			LabelEnable:                 p.cfg.Filter.LabelEnable,
+			Client:                      p.client,
 			GitClient:                   gitClient,
-			Notifier:                    notifier,
-			Scope:                       appCfg.Filter.Scope,
+			Notifier:                    p.notifier,
+			Scope:                       p.cfg.Filter.Scope,
 			Version:                     meta.Version,
 			Startup:                     startupBase,
 			RunUpdatesWithNotifications: runUpdatesWithNotifications,
@@ -876,7 +860,7 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 		},
 	)
 	if err != nil {
-		p.disableRestarts()
+		p.disableRestarts(processCtx)
 		p.log.Error().Err(err).Msg(logging.APISetupFailed)
 
 		return &exitError{err: err, msg: "", code: 1}
@@ -887,13 +871,13 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 	// only waits for an update the API started and announces nothing.
 	err = schedule.RunUpgradesOnSchedule(ctx, schedule.ScheduleDeps{
 		Logger:                p.log,
-		Filter:                cfg.Filter,
+		Filter:                runCfg.Filter,
 		Lock:                  updateLock,
-		ScheduleSpec:          appCfg.Schedule.Spec,
+		ScheduleSpec:          p.cfg.Schedule.Spec,
 		Startup:               startupBase,
 		WriteStartupMessage:   logging.WriteStartupMessage,
 		RunUpdate:             runUpdatesWithNotifications,
-		UpdateOnStart:         cfg.UpdateOnStart,
+		UpdateOnStart:         runCfg.UpdateOnStart,
 		ReplacedOlderInstance: totalRemovedInstances > 0,
 		BaseParams:            sharedBase,
 	})
@@ -904,7 +888,7 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 	<-apiStopped
 
 	if err != nil {
-		p.disableRestarts()
+		p.disableRestarts(processCtx)
 		p.log.Error().Err(err).Msg(logging.SchedulingFailed)
 
 		return &exitError{err: err, msg: "", code: 1}
@@ -917,34 +901,36 @@ func (p *process) runMain(cfg settings.RunConfig) error {
 //
 // Only the container's main process changes the policy. A host binary and a
 // command started with docker exec, such as a health check probe, leave it
-// alone. A policy that is already "no" is not updated. A failure, including a
+// alone. A process that a stop signal is ending leaves it alone too. Its
+// failure follows from the stop, so a later start would not repeat it. A
+// policy that is already "no" is not updated. A failure, including a
 // container ID that is not known, is logged as an error, because the runtime
 // may then start Watchtower again. Exit paths call it before they report the
 // exit, so the exit's notification includes that error.
-func (p *process) disableRestarts() {
-	if !isContainerMainProcess() {
+//
+// Parameters:
+//   - ctx: The process context, which a stop signal cancels.
+func (p *process) disableRestarts(ctx context.Context) {
+	if !p.isContainerMainProcess() || ctx.Err() != nil {
 		return
 	}
 
-	if currentWatchtowerContainerID == "" {
+	if p.currentContainerID == "" {
 		p.log.Error().Err(errUnknownContainerID).Msg(logging.RestartsKept)
 
 		return
 	}
 
-	if currentWatchtowerContainer != nil && !currentWatchtowerContainer.RestartsAutomatically() {
+	if p.currentContainer != nil && !p.currentContainer.RestartsAutomatically() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		restartPolicyTimeout,
-	)
+	ctx, cancel := context.WithTimeout(ctx, restartPolicyTimeout)
 	defer cancel()
 
-	err := client.SetRestartPolicy(
+	err := p.client.SetRestartPolicy(
 		ctx,
-		currentWatchtowerContainerID,
+		p.currentContainerID,
 		dockerContainer.RestartPolicy{Name: dockerContainer.RestartPolicyDisabled},
 	)
 	if err != nil {
@@ -962,17 +948,18 @@ func (p *process) disableRestarts() {
 // enabled.
 //
 // Parameters:
+//   - ctx: The process context, which a stop signal cancels.
 //   - cmd: The command that failed, whose flags hold the Docker connection
 //     settings.
-func (p *process) disableRestartsBeforeExit(cmd *cobra.Command) {
+func (p *process) disableRestartsBeforeExit(ctx context.Context, cmd *cobra.Command) {
 	if cmd.HasParent() {
 		return
 	}
 
-	if client == nil {
+	if p.client == nil {
 		// Only the main process changes the restart policy, so only it
 		// connects for that.
-		if !isContainerMainProcess() {
+		if !p.isContainerMainProcess() {
 			return
 		}
 
@@ -989,14 +976,14 @@ func (p *process) disableRestartsBeforeExit(cmd *cobra.Command) {
 			// The other client options only change how updates run. The
 			// process is exiting, so it waits only briefly for a daemon that
 			// does not answer.
-			ctx, cancel := context.WithTimeout(context.Background(), restartPolicyTimeout)
-			client, err = newClient(ctx, p.log, containerClient.ClientOptions{Docker: docker})
+			ctx, cancel := context.WithTimeout(ctx, restartPolicyTimeout)
+			p.client, err = p.newClient(ctx, p.log, containerClient.ClientOptions{Docker: docker})
 
 			cancel()
 		}
 
 		if err == nil {
-			err = p.detectCurrentContainerID()
+			err = p.detectCurrentContainerID(ctx)
 		}
 
 		if err != nil {
@@ -1006,7 +993,7 @@ func (p *process) disableRestartsBeforeExit(cmd *cobra.Command) {
 		}
 	}
 
-	p.disableRestarts()
+	p.disableRestarts(ctx)
 }
 
 // isContainerMainProcess reports whether Watchtower is the main process of its
@@ -1024,18 +1011,18 @@ func (p *process) disableRestartsBeforeExit(cmd *cobra.Command) {
 //
 // Returns:
 //   - bool: True for the main process of a container.
-func isContainerMainProcess() bool {
-	pid := processID()
+func (p *process) isContainerMainProcess() bool {
+	pid := p.pid()
 	if pid == 1 {
 		return true
 	}
 
-	if parentProcessID() != 1 || !containerClient.InContainer(processFs) {
+	if p.ppid() != 1 || !containerClient.InContainer(p.fsys) {
 		return false
 	}
 
 	// The kernel provides this list only when built with CONFIG_PROC_CHILDREN.
-	children, err := fs.ReadFile(processFs, "proc/1/task/1/children")
+	children, err := fs.ReadFile(p.fsys, "proc/1/task/1/children")
 	if err != nil {
 		return false
 	}
@@ -1047,26 +1034,34 @@ func isContainerMainProcess() bool {
 // exit path, waiting at most 5 seconds. A failed detection leaves the ID
 // empty.
 //
+// The container is kept too when detection read it from the daemon, so a
+// restart policy that is already "no" is not updated.
+//
+// Parameters:
+//   - ctx: The process context, which a stop signal cancels.
+//
 // Returns:
 //   - error: Non-nil when the ID cannot be detected.
-func (p *process) detectCurrentContainerID() error {
-	ctx, cancel := context.WithTimeout(context.Background(), containerLookupTimeout)
+func (p *process) detectCurrentContainerID(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, containerLookupTimeout)
 	defer cancel()
 
 	var err error
 
-	currentWatchtowerContainerID, err = containerClient.GetCurrentContainerID(p.log, ctx, processFs, client)
+	p.currentContainerID, p.currentContainer, err = containerClient.GetCurrentContainerID(p.log, ctx, p.fsys, p.client)
 
 	return err //nolint:wrapcheck // The error already says that the container ID could not be detected.
 }
 
-// awaitDockerClient pauses for one second before Watchtower first lists containers.
+// currentContainerUnknown reports whether Watchtower runs in a container whose
+// ID it could not detect.
 //
-// It guards against a self-update race in which the new instance's first listing of Watchtower
-// containers can come back empty, which leaves the old instance running. Waiting for a daemon
-// that is not serving its API yet happens earlier, when the client is created.
-func awaitDockerClient(log *zerolog.Logger) {
-	log.Debug().
-		Msg("Sleeping for a second to ensure the docker api client has been properly initialized.")
-	sleepFunc(1 * time.Second)
+// Without its own ID, Watchtower cannot tell itself apart from other
+// instances, so self-updates are disabled.
+//
+// Returns:
+//   - bool: True when the container's ID is unknown.
+func (p *process) currentContainerUnknown() bool {
+	// A host binary has no container ID, so only a containerized run counts.
+	return p.currentContainerID == "" && containerClient.InContainer(p.fsys)
 }

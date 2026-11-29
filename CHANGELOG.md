@@ -10,6 +10,114 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rebind containers that Compose recreates in the same session by @nicholas-fedor in [#4052](https://github.com/nicholas-fedor/watchtower/pull/4052)
+- Stop monitored joiners before their network container in rolling restarts by @nicholas-fedor in [#4048](https://github.com/nicholas-fedor/watchtower/pull/4048)
+- Leave ephemeral orchestrators out of instance cleanup by @nicholas-fedor in [#4044](https://github.com/nicholas-fedor/watchtower/pull/4044)
+
+### Changed
+
+- Stop pausing a second before the first container listing by @nicholas-fedor in [#4046](https://github.com/nicholas-fedor/watchtower/pull/4046)
+
+### Chores
+
+- Update module github.com/docker/compose/v5 to v5.8.1 by @renovate[bot] in [#4062](https://github.com/nicholas-fedor/watchtower/pull/4062)
+- Update github.com/moby/extensions digest to bf2f48d by @renovate[bot] in [#4060](https://github.com/nicholas-fedor/watchtower/pull/4060)
+- Update module github.com/gofiber/contrib/v3/swaggo to v1.0.19 by @renovate[bot] in [#4055](https://github.com/nicholas-fedor/watchtower/pull/4055)
+- Update module github.com/gofiber/contrib/v3/zerolog to v1.1.13 by @renovate[bot] in [#4056](https://github.com/nicholas-fedor/watchtower/pull/4056)
+- Update module github.com/huandu/xstrings to v1.6.6 by @renovate[bot] in [#4054](https://github.com/nicholas-fedor/watchtower/pull/4054)
+- Update module github.com/huandu/xstrings to v1.6.5 by @renovate[bot] in [#4050](https://github.com/nicholas-fedor/watchtower/pull/4050)
+
+## [1.24.2] - 2026-11-24
+
+### Fixed
+
+- Stop guessing among containers that share watchtower's hostname by @nicholas-fedor in [#4035](https://github.com/nicholas-fedor/watchtower/pull/4035)
+- Restart a network container after its rename back times out by @nicholas-fedor in [#4028](https://github.com/nicholas-fedor/watchtower/pull/4028)
+- Identify watchtower in a shared network namespace by @nicholas-fedor in [#4023](https://github.com/nicholas-fedor/watchtower/pull/4023)
+- Stop reporting a session canceled by shutdown as failed by @nicholas-fedor in [#4020](https://github.com/nicholas-fedor/watchtower/pull/4020)
+- Keep the network container when ephemeral self-update replaces watchtower by @nicholas-fedor in [#4011](https://github.com/nicholas-fedor/watchtower/pull/4011)
+- Start containers again when their removal fails by @nicholas-fedor in [#4007](https://github.com/nicholas-fedor/watchtower/pull/4007)
+- Leave out the shm size for host and none IPC modes by @nicholas-fedor in [#4003](https://github.com/nicholas-fedor/watchtower/pull/4003)
+- Warn when revive-stopped is set without include-stopped by @nicholas-fedor in [#3998](https://github.com/nicholas-fedor/watchtower/pull/3998)
+- Recreate containers that join a recreated container's network by @nicholas-fedor in [#3991](https://github.com/nicholas-fedor/watchtower/pull/3991)
+- Leave ls-remote time when a Git API stalls by @nicholas-fedor in [#3978](https://github.com/nicholas-fedor/watchtower/pull/3978)
+- Share one hostname rule for Git hosts by @nicholas-fedor in [#3966](https://github.com/nicholas-fedor/watchtower/pull/3966)
+- Treat fully qualified Git hosts as equal by @nicholas-fedor in [#3963](https://github.com/nicholas-fedor/watchtower/pull/3963)
+- Send Git credentials to self-hosted clone hosts by @nicholas-fedor in [#3949](https://github.com/nicholas-fedor/watchtower/pull/3949)
+- Keep the caller's context in detached Docker calls by @nicholas-fedor in [#3939](https://github.com/nicholas-fedor/watchtower/pull/3939)
+- Handle stop signals in one place by @nicholas-fedor in [#3927](https://github.com/nicholas-fedor/watchtower/pull/3927)
+- Report no-restart compose builds with their built image by @nicholas-fedor in [#3923](https://github.com/nicholas-fedor/watchtower/pull/3923)
+- Print porcelain output only for session reports by @nicholas-fedor in [#3921](https://github.com/nicholas-fedor/watchtower/pull/3921)
+- Log the DOCKER_TLS_VERIFY value the orchestrator receives by @nicholas-fedor in [#3917](https://github.com/nicholas-fedor/watchtower/pull/3917)
+- Wait only for the part of a rate-limit token not yet earned by @nicholas-fedor in [#3915](https://github.com/nicholas-fedor/watchtower/pull/3915)
+- Ignore advertised rate limits slower than one request per 30 seconds by @nicholas-fedor in [#3913](https://github.com/nicholas-fedor/watchtower/pull/3913)
+
+### Changed
+
+- Remove unused host classification by @nicholas-fedor in [#3960](https://github.com/nicholas-fedor/watchtower/pull/3960)
+- Decide anonymous Git access in one place by @nicholas-fedor in [#3943](https://github.com/nicholas-fedor/watchtower/pull/3943)
+- Pass process dependencies through the process by @nicholas-fedor in [#3937](https://github.com/nicholas-fedor/watchtower/pull/3937)
+- Move invocation state onto the process by @nicholas-fedor in [#3932](https://github.com/nicholas-fedor/watchtower/pull/3932)
+- Return orchestrator errors to the exit path by @nicholas-fedor in [#3925](https://github.com/nicholas-fedor/watchtower/pull/3925)
+
+### Documentation
+
+- Note that recreated containers lose their static ip by @nicholas-fedor in [#4005](https://github.com/nicholas-fedor/watchtower/pull/4005)
+- Limit Git credentials to HTTPS and SSH remotes by @nicholas-fedor in [#3945](https://github.com/nicholas-fedor/watchtower/pull/3945)
+
+### Tests
+
+- Send webhook test notifications through their own transport by @nicholas-fedor in [#3953](https://github.com/nicholas-fedor/watchtower/pull/3953)
+- Isolate tests from settings in the shell environment by @nicholas-fedor in [#3919](https://github.com/nicholas-fedor/watchtower/pull/3919)
+
+### Reverted
+
+- Restore github.com/docker/secrets-engine/x v0.8.5 by @nicholas-fedor in [#3954](https://github.com/nicholas-fedor/watchtower/pull/3954)
+
+### Chores
+
+- Update docker secrets-engine modules by @nicholas-fedor in [#4042](https://github.com/nicholas-fedor/watchtower/pull/4042)
+- Update module github.com/docker/cli to v29.10.1+incompatible by @renovate[bot] in [#4039](https://github.com/nicholas-fedor/watchtower/pull/4039)
+- Update module github.com/gofiber/schema to v1.10.2 by @renovate[bot] in [#4037](https://github.com/nicholas-fedor/watchtower/pull/4037)
+- Update module github.com/gofiber/schema to v1.10.1 by @renovate[bot] in [#4033](https://github.com/nicholas-fedor/watchtower/pull/4033)
+- Update sigstore/cosign-installer action to v4.1.4 by @renovate[bot] in [#4034](https://github.com/nicholas-fedor/watchtower/pull/4034)
+- Update github/codeql-action action to v4.39.5 by @renovate[bot] in [#4030](https://github.com/nicholas-fedor/watchtower/pull/4030)
+- Update module github.com/nicholas-fedor/shoutrrr to v0.25.1 by @renovate[bot] in [#4031](https://github.com/nicholas-fedor/watchtower/pull/4031)
+- Update module github.com/moby/sys/user to v0.5.1 by @renovate[bot] in [#4026](https://github.com/nicholas-fedor/watchtower/pull/4026)
+- Update anchore/sbom-action action to v0.24.4 by @renovate[bot] in [#4019](https://github.com/nicholas-fedor/watchtower/pull/4019)
+- Update golang.org/x/exp digest to d6646c5 by @renovate[bot] in [#4018](https://github.com/nicholas-fedor/watchtower/pull/4018)
+- Update module github.com/jedib0t/go-pretty/v6 to v6.9.3 by @renovate[bot] in [#4013](https://github.com/nicholas-fedor/watchtower/pull/4013)
+- Update module github.com/vektra/mockery/v3 to v3.9.2 by @renovate[bot] in [#4014](https://github.com/nicholas-fedor/watchtower/pull/4014)
+- Update google.golang.org/genproto/googleapis/rpc digest to 1e707ab by @renovate[bot] in [#4010](https://github.com/nicholas-fedor/watchtower/pull/4010)
+- Update google.golang.org/genproto/googleapis/api digest to 1e707ab by @renovate[bot] in [#4009](https://github.com/nicholas-fedor/watchtower/pull/4009)
+- Update module github.com/valyala/fasthttp to v1.80.0 by @renovate[bot] in [#4001](https://github.com/nicholas-fedor/watchtower/pull/4001)
+- Update golang.org/x/exp digest to e1094ee by @renovate[bot] in [#3997](https://github.com/nicholas-fedor/watchtower/pull/3997)
+- Update module go.opentelemetry.io/auto/sdk to v1.2.2 by @renovate[bot] in [#3993](https://github.com/nicholas-fedor/watchtower/pull/3993)
+- Update golang.org/x/exp digest to 8801fbd by @renovate[bot] in [#3990](https://github.com/nicholas-fedor/watchtower/pull/3990)
+- Update github.com/moby/extensions digest to fb779cf by @renovate[bot] in [#3989](https://github.com/nicholas-fedor/watchtower/pull/3989)
+- Update module github.com/huandu/xstrings to v1.6.4 by @renovate[bot] in [#3986](https://github.com/nicholas-fedor/watchtower/pull/3986)
+- Update module github.com/klauspost/compress to v1.20.5 by @renovate[bot] in [#3987](https://github.com/nicholas-fedor/watchtower/pull/3987)
+- Update github/codeql-action action to v4.39.4 by @renovate[bot] in [#3985](https://github.com/nicholas-fedor/watchtower/pull/3985)
+- Update golang.org/x/exp digest to b6de8d3 by @renovate[bot] in [#3983](https://github.com/nicholas-fedor/watchtower/pull/3983)
+- Update docker/dockerfile:1 docker digest to 572cebb by @renovate[bot] in [#3982](https://github.com/nicholas-fedor/watchtower/pull/3982)
+- Update module github.com/moby/buildkit to v0.35.1 by @renovate[bot] in [#3974](https://github.com/nicholas-fedor/watchtower/pull/3974)
+- Update module github.com/gofiber/contrib/v3/zerolog to v1.1.12 by @renovate[bot] in [#3969](https://github.com/nicholas-fedor/watchtower/pull/3969)
+- Update module github.com/gofiber/contrib/v3/swaggo to v1.0.18 by @renovate[bot] in [#3968](https://github.com/nicholas-fedor/watchtower/pull/3968)
+- Drop the stale gocyclo exclusion note by @nicholas-fedor in [#3971](https://github.com/nicholas-fedor/watchtower/pull/3971)
+- Update golang.org/x/exp digest to b15d094 by @renovate[bot] in [#3961](https://github.com/nicholas-fedor/watchtower/pull/3961)
+- Merge automerged updates only after every check passes by @nicholas-fedor in [#3957](https://github.com/nicholas-fedor/watchtower/pull/3957)
+- Update module github.com/docker/secrets-engine/x to v0.9.0 by @renovate[bot] in [#3951](https://github.com/nicholas-fedor/watchtower/pull/3951)
+- Update ossf/scorecard-action action to v2.6.0 by @renovate[bot] in [#3947](https://github.com/nicholas-fedor/watchtower/pull/3947)
+- Update google.golang.org/genproto/googleapis/rpc digest to c8830f6 by @renovate[bot] in [#3941](https://github.com/nicholas-fedor/watchtower/pull/3941)
+- Update google.golang.org/genproto/googleapis/api digest to c8830f6 by @renovate[bot] in [#3935](https://github.com/nicholas-fedor/watchtower/pull/3935)
+- Update golang.org/x/exp digest to 2791e40 by @renovate[bot] in [#3934](https://github.com/nicholas-fedor/watchtower/pull/3934)
+- Update google.golang.org/genproto/googleapis/api digest to e6950dc by @renovate[bot] in [#3930](https://github.com/nicholas-fedor/watchtower/pull/3930)
+- Update golang.org/x/exp digest to 45f4102 by @renovate[bot] in [#3929](https://github.com/nicholas-fedor/watchtower/pull/3929)
+
+## [1.24.1] - 2026-11-18
+
+### Fixed
+
 - Skip containers that docker engine runs for jobs by @nicholas-fedor in [#3892](https://github.com/nicholas-fedor/watchtower/pull/3892)
 - Send the legacy gotify token in the request header by @nicholas-fedor in [#3893](https://github.com/nicholas-fedor/watchtower/pull/3893)
 - Keep compose jobs out of git-monitored applies by @nicholas-fedor in [#3888](https://github.com/nicholas-fedor/watchtower/pull/3888)
@@ -179,6 +287,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Chores
 
+- Update module github.com/gofiber/schema to v1.10.0 by @renovate[bot] in [#3911](https://github.com/nicholas-fedor/watchtower/pull/3911)
+- Add tasks that tag the next release by @nicholas-fedor in [#3909](https://github.com/nicholas-fedor/watchtower/pull/3909)
+- Update module github.com/mattn/go-shellwords to v1.0.17 by @renovate[bot] in [#3906](https://github.com/nicholas-fedor/watchtower/pull/3906)
+- Update step-security/harden-runner action to v2.23.0 by @renovate[bot] in [#3907](https://github.com/nicholas-fedor/watchtower/pull/3907)
 - Explain why compose-go only updates with docker/compose by @nicholas-fedor in [#3904](https://github.com/nicholas-fedor/watchtower/pull/3904)
 - Update module github.com/nicholas-fedor/shoutrrr to v0.25.0 by @renovate[bot] in [#3890](https://github.com/nicholas-fedor/watchtower/pull/3890)
 - Update module github.com/go-openapi/jsonpointer to v1.0.3 by @renovate[bot] in [#3886](https://github.com/nicholas-fedor/watchtower/pull/3886)
@@ -4539,7 +4651,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Compare Releases
 
-- [unreleased](https://github.com/nicholas-fedor/watchtower/compare/v1.24.0...HEAD)
+- [unreleased](https://github.com/nicholas-fedor/watchtower/compare/v1.24.2...HEAD)
+- [1.24.2](https://github.com/nicholas-fedor/watchtower/compare/v1.24.1...v1.24.2)
+- [1.24.1](https://github.com/nicholas-fedor/watchtower/compare/v1.24.0...v1.24.1)
 - [1.24.0](https://github.com/nicholas-fedor/watchtower/compare/v1.23.2...v1.24.0)
 - [1.23.2](https://github.com/nicholas-fedor/watchtower/compare/v1.23.1...v1.23.2)
 - [1.23.1](https://github.com/nicholas-fedor/watchtower/compare/v1.23.0...v1.23.1)

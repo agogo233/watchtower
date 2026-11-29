@@ -12,6 +12,9 @@ import (
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
 
+	cerrdefs "github.com/containerd/errdefs"
+
+	composeApply "github.com/nicholas-fedor/watchtower/internal/compose/apply"
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	containerClient "github.com/nicholas-fedor/watchtower/internal/container/client"
 	"github.com/nicholas-fedor/watchtower/internal/container/filters"
@@ -57,6 +60,10 @@ type Client interface {
 	GetImageAnnotations(ctx context.Context, imageRef string) oci.Annotations
 	// GetImageDiskUsage returns the daemon's image storage usage.
 	GetImageDiskUsage(ctx context.Context) (containerClient.ImageDiskUsage, error)
+	// ListNetworkDependents returns the containers that join another
+	// container's network namespace and that the session's listing left out,
+	// such as stopped and paused ones.
+	ListNetworkDependents(ctx context.Context) ([]*container.Container, error)
 }
 
 // stalenessCheck is the outcome of one container's staleness check, before
@@ -161,7 +168,7 @@ func update(
 		watcher = gitClient[0]
 	}
 
-	gitSession := rebuild.NewSession(watcher, config.Docker)
+	gitSession := rebuild.NewSession(watcher, composeApply.NewClient(config.Docker))
 
 	// Initialize logging for the update process start.
 	log.Debug().Msg("Starting container update check")
@@ -203,7 +210,9 @@ func update(
 		config.CurrentContainerID,
 		&cleanupImageInfos,
 	)
-	if cleanupErr != nil {
+	// A stop that cancels the cleanup is no failure. The staleness check then
+	// ends the session.
+	if cleanupErr != nil && !stoppedBy(ctx, cleanupErr) {
 		log.Warn().
 			Err(cleanupErr).
 			Msg("Failed to clean up old Watchtower containers, continuing update cycle")
@@ -283,7 +292,7 @@ func update(
 		skipped,
 	)
 	if err != nil {
-		return nil, cleanupImageInfos, err
+		return progress.Report(log), cleanupImageInfos, err
 	}
 
 	// Perform updates and restarts, either with rolling restarts or in batches.
@@ -473,9 +482,9 @@ func checkDependencies(
 // Returns:
 //   - bool: True when a check of Watchtower's own image failed. A cooldown
 //     deferral does not count.
-//   - error: Non-nil when ctx ends before every check is recorded. It wraps
-//     the context's error as "update canceled". The containers without a
-//     result are reported as skipped with the context's error.
+//   - error: Non-nil when ctx ends during the phase. It wraps the context's
+//     error as "update canceled". The containers without a result are
+//     reported as skipped with the context's error.
 func checkStaleness(
 	log *zerolog.Logger,
 	ctx context.Context,
@@ -596,10 +605,13 @@ func checkStaleness(
 		log.Debug().
 			Err(err).
 			Msg("Parallel staleness checks completed with error")
+	}
 
-		// A worker returns an error only when the session is canceled. A
-		// canceled check records nothing, so its container and those whose
-		// check never ran are reported as skipped.
+	// A worker returns an error only when the session is canceled. A canceled
+	// check records nothing, so its container and those whose check never ran
+	// are reported as skipped. A session canceled while its last checks failed
+	// on their own also ends here, with those failures recorded.
+	if err != nil || ctx.Err() != nil {
 		return canceled()
 	}
 
@@ -634,8 +646,8 @@ func checkStaleness(
 //
 // Returns:
 //   - stalenessCheck: The check's outcome.
-//   - error: Non-nil only when ctx ends. A failed check is returned in the
-//     outcome instead.
+//   - error: Non-nil only when the check fails because ctx ended. Any other
+//     failed check is returned in the outcome.
 func checkContainerStaleness(
 	log, clog *zerolog.Logger,
 	ctx context.Context,
@@ -675,10 +687,10 @@ func checkContainerStaleness(
 		)
 	}
 
-	// Only the session's own cancellation ends the scan. A check that
-	// fails with a timeout of its own, such as a registry request
-	// reaching its client timeout, is that container's check error.
-	if result.checkErr != nil && ctx.Err() != nil {
+	// Only the end of the session's own context ends the scan. A check that
+	// fails on its own is that container's check error, even during a stop.
+	// That covers a registry request reaching its client timeout.
+	if endedBy(ctx, result.checkErr) {
 		return stalenessCheck{}, fmt.Errorf("staleness check canceled: %w", ctx.Err())
 	}
 
@@ -908,12 +920,17 @@ func skipFailedUpdateCheck(
 // it. The list leaves out the containers that Compose already recreated and
 // the no-restart Git builds. The containers the dependency phase skipped are
 // kept out of the sorts and the implicit restarts. They are placed after the
-// other monitored containers.
+// other monitored containers. A container that joins the network namespace of
+// a container on the list is rebound and placed after it, whether or not it
+// is monitored or running. That includes a container that Compose created in
+// the rebuilds.
 //
 // Parameters:
 //   - log: Process logger.
 //   - ctx: Context for cancellation and timeouts.
-//   - client: Container client for the Git image builds.
+//   - client: Container client for the Git image builds, the listing of
+//     stopped network dependents, and the inspection of the containers Compose
+//     created.
 //   - config: Update parameters.
 //   - gitSession: The session's Git monitor.
 //   - progress: Session progress that receives the rebuild results.
@@ -925,7 +942,8 @@ func skipFailedUpdateCheck(
 //
 // Returns:
 //   - []*container.Container: The containers to restart, in restart order.
-//   - error: Non-nil when a dependency sort fails.
+//   - error: Non-nil when a dependency sort or the listing of stopped network
+//     dependents fails.
 func planRestarts(
 	log *zerolog.Logger,
 	ctx context.Context,
@@ -984,6 +1002,20 @@ func planRestarts(
 		Int("restart_count", len(allContainersToRestart)).
 		Msg("Prepared containers for restart")
 
+	// The Git rebuilds can recreate containers through Compose, so the
+	// containers outside the session's listing that may need rebinding are
+	// listed first. A failed
+	// listing then leaves every container as it was. The rebuilds only take
+	// containers out of the plan, so an empty plan stays empty.
+	var unlistedDependents []*container.Container
+
+	if len(allContainersToRestart) > 0 {
+		unlistedDependents, err = client.ListNetworkDependents(ctx)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // The client's error already names the failed listing.
+		}
+	}
+
 	gitFailed := make(map[container.ContainerID]error)
 	gitSession.PrepareRebuilds(
 		log,
@@ -999,8 +1031,9 @@ func planRestarts(
 	// Work out the implicit restarts again without the failed rebuilds, which are no longer stale.
 	// Their dependents then stay running. The skipped containers stay out, as in the first pass.
 	// No-restart builds stay out because every container in the plan is stopped.
-	excluded := make(map[container.ContainerID]struct{}, len(skipped))
-	maps.Copy(excluded, gitSession.NoRestartBuiltIDs(config))
+	noRestartBuilds := gitSession.NoRestartBuiltIDs(config)
+	excluded := make(map[container.ContainerID]struct{}, len(skipped)+len(noRestartBuilds))
+	maps.Copy(excluded, noRestartBuilds)
 	maps.Copy(excluded, skipped)
 
 	allContainersToRestart = implicitrestart.Reconcile(
@@ -1017,9 +1050,37 @@ func planRestarts(
 		return nil, sortFailed(log, "Failed to sort all containers to restart by dependencies", err)
 	}
 
+	// The containers that join the namespace of a container Compose applied
+	// are rebound too, so this comes before the applied ones are left out.
+	// A container the dependency phase skipped is still rebound, since it
+	// keeps the image it runs and would lose its network otherwise. A
+	// no-restart build keeps running as it is.
+	allContainersToRestart = implicitrestart.Rebind(log,
+		graph,
+		allContainersToRestart,
+		slices.Concat(allContainers, unlistedDependents),
+		noRestartBuilds,
+	)
+
 	// Compose already recreated the containers it applied. Do not recreate
 	// them again from their inspect data.
-	return gitSession.ExcludeApplied(allContainersToRestart), nil
+	allContainersToRestart = gitSession.ExcludeApplied(allContainersToRestart)
+
+	// Compose names a joined container by its ID when it creates a container,
+	// so a container it created above that joins a container Watchtower
+	// recreates keeps the ID that the replacement makes stale. The listing
+	// came before the rebuilds, so these containers are inspected now and
+	// rebound. A container that joins an applied container is left alone
+	// because Compose created it against that container's replacement, which
+	// is not on the list.
+	if ids := gitSession.ComposeContainerIDs(); len(ids) > 0 && len(allContainersToRestart) > 0 {
+		composeCreated := inspectUnlisted(log, ctx, client, ids, allContainers)
+		if len(composeCreated) > 0 {
+			allContainersToRestart = implicitrestart.Rebind(log, graph, allContainersToRestart, composeCreated, nil)
+		}
+	}
+
+	return allContainersToRestart, nil
 }
 
 // sortFailed logs a failure to order the containers by dependency and returns
@@ -1038,6 +1099,65 @@ func sortFailed(log *zerolog.Logger, msg string, err error) error {
 		Msg(msg)
 
 	return fmt.Errorf("%w: %w", errSortDependenciesFailed, err)
+}
+
+// inspectUnlisted inspects each container of ids that listed does not hold.
+//
+// A container removed since Compose created it is left out, since it has no
+// network left to rebind. A container whose inspection fails otherwise is
+// left out with a warning, since it may keep the network of a container that
+// is recreated. The inspections stop when ctx ends.
+//
+// Parameters:
+//   - log: Process logger.
+//   - ctx: Context for the inspections.
+//   - client: Container client.
+//   - ids: IDs of the containers to inspect.
+//   - listed: Containers already listed, which are not inspected again.
+//
+// Returns:
+//   - []*container.Container: The inspected containers, in the order of ids.
+func inspectUnlisted(
+	log *zerolog.Logger,
+	ctx context.Context,
+	client Client,
+	ids []container.ContainerID,
+	listed []*container.Container,
+) []*container.Container {
+	held := make(map[container.ContainerID]bool, len(listed)+len(ids))
+	for _, c := range listed {
+		held[c.ID()] = true
+	}
+
+	var inspected []*container.Container
+
+	for _, containerID := range ids {
+		if held[containerID] {
+			continue
+		}
+
+		held[containerID] = true
+
+		c, err := client.GetContainer(ctx, containerID)
+
+		switch {
+		case err == nil:
+			inspected = append(inspected, c)
+		case cerrdefs.IsNotFound(err):
+			// The container was removed since Compose created it, so there is
+			// no network to rebind.
+		case endedBy(ctx, err):
+			// The restarts report the session's end for every container.
+			return inspected
+		default:
+			log.Warn().
+				Err(err).
+				Str("container_id", containerID.ShortID()).
+				Msg(logging.ComposeContainerUninspected)
+		}
+	}
+
+	return inspected
 }
 
 // unmonitoredContainers returns the containers of allContainers that are not

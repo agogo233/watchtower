@@ -176,7 +176,8 @@ type ImageDiskUsage struct {
 //
 // Returns:
 //   - *Client: The initialized client. It is nil when the error is not.
-//   - error: Non-nil when the client cannot be built or rebuilt. An unanswered ping is not an
+//   - error: Non-nil when the client cannot be built or rebuilt, or when ctx ends before the
+//     daemon answers. A daemon that has not answered when the three minutes are up is not an
 //     error.
 func NewClient(ctx context.Context, log *zerolog.Logger, opts ClientOptions) (*Client, error) {
 	connection, err := opts.Docker.ConnectionOptions()
@@ -226,8 +227,9 @@ func NewClient(ctx context.Context, log *zerolog.Logger, opts ClientOptions) (*C
 // When the configured API version is incompatible with the server, it recreates the client
 // without a fixed version so negotiation can select a supported API. A fixed version is
 // incompatible when the ping fails with a not-found error, or when it is newer than the API
-// version the daemon reports. Other ping failures are non-fatal: the client is returned and
-// version negotiation is deferred until the first API call.
+// version the daemon reports. When ctx ends before the daemon answers, its error is returned.
+// Other ping failures, including the end of the three-minute wait, are non-fatal: the client
+// is returned and version negotiation is deferred until the first API call.
 //
 // Parameters:
 //   - ctx: Bounds the wait for the daemon.
@@ -239,7 +241,8 @@ func NewClient(ctx context.Context, log *zerolog.Logger, opts ClientOptions) (*C
 // Returns:
 //   - *dockerClient.Client: Client to use for subsequent API calls (possibly recreated).
 //   - dockerClient.PingResult: Result of a successful ping, or zero when ping failed.
-//   - error: Non-nil only when the client cannot be recreated after an incompatible API version.
+//   - error: Non-nil when ctx ends before the daemon answers, or when the client cannot be
+//     recreated after an incompatible API version.
 func negotiateDockerAPI(
 	ctx context.Context,
 	log *zerolog.Logger,
@@ -270,6 +273,12 @@ func negotiateDockerAPI(
 
 		cli = recreated
 		result, err = pingUntilServing(ctx, log, cli)
+	}
+
+	// An error from the end of ctx is neither a not-found error nor a version
+	// answer, so the fallback above never runs for it.
+	if err != nil && ctx.Err() != nil {
+		return cli, dockerClient.PingResult{}, fmt.Errorf("wait for Docker daemon: %w", context.Cause(ctx))
 	}
 
 	if err != nil {
@@ -563,6 +572,86 @@ func (c *Client) ListLabeledContainers(ctx context.Context, label string) ([]*co
 	return inspectListedContainers(c.logger(), ctx, c.api, listOptions, nil)
 }
 
+// ListNetworkDependents returns the containers that join another container's
+// network namespace and that the update's own listing leaves out.
+//
+// The update lists running containers, stopped ones with the include-stopped
+// configuration option, and restarting ones with the include-restarting
+// configuration option. This lists the rest of those states and paused
+// containers, so a container that joins a recreated container is found in any
+// state. Only the containers in another container's namespace are inspected,
+// along with those the list reports without a network mode, as Podman before
+// version 6 lists every container.
+//
+// Parameters:
+//   - ctx: Context for cancellation and timeout control.
+//
+// Returns:
+//   - []*container.Container: The dependents, in list order.
+//   - error: Non-nil if listing or an inspect fails for a reason other than
+//     the container being gone.
+func (c *Client) ListNetworkDependents(ctx context.Context) ([]*container.Container, error) {
+	// The states the update lists are left out. The list is read without a
+	// status filter, since Podman rejects a filter for the restarting state
+	// it does not have, and Watchtower may not know it manages Podman, for
+	// example a remote Podman host.
+	listed := buildListFilterArgs(c.ClientOptions, false)["status"]
+	unlistedStates := slices.DeleteFunc([]dockerContainer.ContainerState{
+		dockerContainer.StatePaused,
+		dockerContainer.StateCreated,
+		dockerContainer.StateExited,
+		dockerContainer.StateRestarting,
+	}, func(state dockerContainer.ContainerState) bool {
+		return listed[string(state)]
+	})
+
+	all, err := c.api.ContainerList(ctx, dockerClient.ContainerListOptions{All: true})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errListContainersFailed, err)
+	}
+
+	candidates := make([]dockerContainer.Summary, 0, len(all.Items))
+
+	for _, summary := range all.Items {
+		if !slices.Contains(unlistedStates, summary.State) {
+			continue
+		}
+
+		mode := dockerContainer.NetworkMode(summary.HostConfig.NetworkMode)
+
+		// Podman before version 6 leaves the network mode out of its
+		// container list. A plain inspect reads it, so only a dependent gets
+		// the full inspect of its image and volumes-from sources below.
+		if mode == "" {
+			inspected, err := c.api.ContainerInspect(ctx, summary.ID, dockerClient.ContainerInspectOptions{})
+			if cerrdefs.IsNotFound(err) {
+				continue
+			}
+
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errListContainersFailed, err)
+			}
+
+			if inspected.Container.HostConfig != nil {
+				mode = inspected.Container.HostConfig.NetworkMode
+			}
+		}
+
+		if mode.IsContainer() {
+			candidates = append(candidates, summary)
+		}
+	}
+
+	dependents, err := inspectSummaries(c.logger(), ctx, c.api, candidates, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.DeleteFunc(dependents, func(dependent *container.Container) bool {
+		return dependent.NetworkContainer() == ""
+	}), nil
+}
+
 // GetContainer fetches detailed information about a specific container by its ID.
 //
 // Parameters:
@@ -658,9 +747,17 @@ func (c *Client) GetCurrentWatchtowerContainer(
 	)
 	if err != nil {
 		// Report the last inspect error rather than the retry loop's summary.
+		// When ctx ended the retries, the error also matches ctx's cause, so
+		// the caller can tell a lookup that ctx cut short from one that failed.
+		// An error that ended them for another reason stays its own.
 		retryErr := backoff.AsRetryError(err)
 		if retryErr != nil {
 			err = retryErr.LastErr
+
+			endedByCtx := ctx.Err() != nil && errors.Is(retryErr.Cause, context.Cause(ctx))
+			if endedByCtx && !errors.Is(err, ctx.Err()) {
+				err = fmt.Errorf("%w: %w", err, context.Cause(ctx))
+			}
 		}
 
 		clog.Debug().
@@ -709,7 +806,8 @@ func (c *Client) StopContainer(ctx context.Context, target *container.Container,
 //
 // AutoRemove containers that were running are left for Docker to delete after
 // stop. Non-running AutoRemove containers are removed explicitly so the name
-// is available for recreation.
+// is available for recreation. The remove-volumes configuration option does
+// not apply to a container whose replacement keeps its anonymous volumes.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
@@ -725,7 +823,7 @@ func (c *Client) StopAndRemoveContainer(ctx context.Context, target *container.C
 		c.api,
 		target,
 		timeout,
-		c.RemoveVolumes,
+		c.RemoveVolumes && !target.KeepsAnonymousVolumes(),
 	)
 	if err != nil {
 		c.logger().Debug().

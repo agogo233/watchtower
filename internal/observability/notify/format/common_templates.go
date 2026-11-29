@@ -19,6 +19,10 @@ var commonTemplates = map[string]string{
 	// "Docker image usage budget enabled" (startup budget configuration),
 	// "Registry rate limit retries exhausted. Container failed for this cycle" (update failed on a registry rate limit),
 	// "Could not update container" (update failed after its check),
+	// "Could not reconnect container to the network of a recreated container"
+	// (a container sharing a recreated container's network could not join the new one),
+	// "Could not inspect a container Compose created. It may lose its network if it joins a recreated container"
+	// (a container from a Compose apply could not be checked for a shared network),
 	// "Ignoring depends-on entry that names no container" (depends-on label entry matched nothing),
 	// "Skipping container update (self-dependency)" (container depends on itself),
 	// "Skipping container update (circular dependency)" (container is in a dependency cycle),
@@ -130,6 +134,10 @@ var commonTemplates = map[string]string{
     Skipped {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}: invalid git-host
 {{- else if or (eq $msg "Registry rate limit retries exhausted. Container failed for this cycle") (eq $msg "Could not update container") -}}
     Update failed for {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}} ({{with (index $e.Data "image")}}{{.}}{{else}}unknown{{end}}){{with (index $e.Data "error")}}: {{.}}{{end}}
+{{- else if eq $msg "Could not reconnect container to the network of a recreated container" -}}
+    Could not reconnect {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}} to the network of {{with (index $e.Data "network_container")}}{{.}}{{else}}a recreated container{{end}}{{with (index $e.Data "error")}}: {{.}}{{end}}
+{{- else if eq $msg "Could not inspect a container Compose created. It may lose its network if it joins a recreated container" -}}
+    Could not inspect {{with (index $e.Data "container_id")}}container {{.}}{{else}}a container{{end}} that Compose created. It may lose its network if it joins a recreated container{{with (index $e.Data "error")}}: {{.}}{{end}}
 {{- else if eq $msg "Ignoring depends-on entry that names no container" -}}
     Ignored depends-on {{with (index $e.Data "depends_on")}}{{.}}{{else}}entry{{end}} for {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}: no container has that name
 {{- else if eq $msg "Skipping container update (self-dependency)" -}}
@@ -222,6 +230,7 @@ var commonTemplates = map[string]string{
 	// If no containers matched the filter, outputs "no containers matched filter".
 	// Expects .Report.All []Container slice with Name, ImageName, State, Error fields.
 	// States include: Updated, Restarted, Fresh, Skipped, Failed.
+	// It renders nothing without a session report. Log lines outside an update session, such as the startup messages, then send nothing.
 	`porcelain.v1.summary-no-log`: `
 {{- if .Report -}}
   {{- /* Iterate over all containers */ -}}
@@ -231,8 +240,6 @@ var commonTemplates = map[string]string{
   {{- else -}}
     no containers matched filter
   {{- end -}}
-{{- else -}}
-  no containers matched filter
 {{- end -}}`,
 
 	// "json.v1" template outputs the entire data structure as JSON for programmatic consumption.
@@ -243,5 +250,6 @@ var commonTemplates = map[string]string{
 	// "porcelain.json" template outputs the update report as a stable JSON document with per-container details.
 	// It omits log entries and focuses on the report: name, image, image_id, latest_image_id, state, update_available, and error.
 	// Expects .Report with an All() method returning the report's containers.
-	`porcelain.json`: `{{ .Report | ToPorcelainJSON }}`,
+	// It renders nothing without a session report. Log lines outside an update session, such as the startup messages, then send nothing.
+	`porcelain.json`: `{{ with .Report }}{{ ToPorcelainJSON . }}{{ end }}`,
 }

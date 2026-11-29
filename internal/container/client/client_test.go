@@ -400,6 +400,26 @@ func TestClient(t *testing.T) {
 			})
 		})
 
+		t.Run("removing a rebound container with remove-volumes", func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("should keep its volumes for the replacement", func(t *testing.T) {
+				t.Parallel()
+
+				api := newDockerAPI(t)
+				api.EXPECT().ContainerRemove(mock.Anything, mockContainerID, dockerClient.ContainerRemoveOptions{Force: true}).
+					Return(dockerClient.ContainerRemoveResult{}, nil).Once()
+
+				rebound := modelfixture.Container(containerfixture.WithContainerState(dockerContainer.State{Running: false}))
+				rebound.SetRebinding(true)
+
+				client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: true}
+
+				err := client.StopAndRemoveContainer(t.Context(), rebound, time.Second)
+				require.NoError(t, err)
+			})
+		})
+
 		t.Run("stopping a container with AutoRemove enabled", func(t *testing.T) {
 			t.Parallel()
 
@@ -715,7 +735,7 @@ func TestClient(t *testing.T) {
 					require.NoError(t, err)
 
 					networkMode := c.ContainerInfo().HostConfig.NetworkMode
-					assert.Equal(t, fixtureNetSupplierContainerName, networkMode.ConnectedContainer())
+					assert.Equal(t, container.NormalizeContainerName(fixtureNetSupplierContainerName), networkMode.ConnectedContainer())
 				})
 			})
 
@@ -1855,6 +1875,155 @@ func TestListLabeledContainers(t *testing.T) {
 	}
 }
 
+// TestListNetworkDependents verifies that the containers that join another
+// container's network namespace are listed in every state the update's own
+// listing leaves out. Paused containers are always listed, stopped ones
+// without the include-stopped configuration option, and restarting ones
+// without the include-restarting configuration option. The list is read
+// without a status filter, since Podman rejects one for the restarting state
+// and Watchtower may not know it manages Podman. Dependents are matched by
+// the listed network mode or by inspect where the list leaves the network
+// mode out, as Podman before version 6 does.
+func TestListNetworkDependents(t *testing.T) {
+	t.Parallel()
+
+	supplier := modelfixture.Container(
+		containerfixture.WithName(fixtureNetSupplierContainerName),
+		containerfixture.WithID(string(fixtureNetSupplier.id)),
+	)
+	joinsSupplier := "container:" + string(fixtureNetSupplier.id)
+
+	// The strict mock fails on an inspect of the container in a listed state.
+	t.Run("lists the states the update leaves out", func(t *testing.T) {
+		t.Parallel()
+
+		tests := []struct {
+			name    string
+			options ClientOptions
+			// kept is a state the update leaves out, and listed one it
+			// lists.
+			kept, listed dockerContainer.ContainerState
+		}{
+			{name: "restarting", kept: dockerContainer.StateRestarting, listed: dockerContainer.StateRunning},
+			{name: "stopped", kept: dockerContainer.StateExited, listed: dockerContainer.StateRunning},
+			{name: "created", kept: dockerContainer.StateCreated, listed: dockerContainer.StateRunning},
+			{
+				name:    "paused with include-stopped and include-restarting",
+				options: ClientOptions{IncludeStopped: true, IncludeRestarting: true},
+				kept:    dockerContainer.StatePaused,
+				listed:  dockerContainer.StateExited,
+			},
+			{
+				name:    "paused with include-restarting",
+				options: ClientOptions{IncludeRestarting: true},
+				kept:    dockerContainer.StatePaused,
+				listed:  dockerContainer.StateRestarting,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				api := newDockerAPI(t)
+				api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{All: true}).
+					Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+						networkSummary(fixtureNetConsumer.id, joinsSupplier, tt.kept),
+						networkSummary(fixtureStopped.id, joinsSupplier, tt.listed),
+						networkSummary("bridged-id", "default", tt.kept),
+					}}, nil).Once()
+				expectContainerFixtures(t, api, fixtureNetConsumer)
+
+				client := &Client{ClientOptions: tt.options, log: newTestLogger(t), api: api}
+
+				got, err := client.ListNetworkDependents(t.Context())
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				assert.Equal(t, fixtureNetConsumer.id, got[0].ID())
+				assert.True(t, got[0].JoinsNetworkOf(supplier))
+			})
+		}
+	})
+
+	// Only the dependent gets the full inspect of its image. The strict mock
+	// fails on an image inspect for the other container.
+	t.Run("network mode missing from the list is read by inspect", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, mock.Anything).
+			Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+				networkSummary(fixtureNetConsumer.id, "", dockerContainer.StateExited),
+				networkSummary(fixtureStopped.id, "", dockerContainer.StateExited),
+			}}, nil).Once()
+		expectContainerFixture(t, api, fixtureNetConsumer)
+		expectContainerFixture(t, api, fixtureStopped)
+		expectContainerFixtures(t, api, fixtureNetConsumer)
+
+		client := &Client{log: newTestLogger(t), api: api}
+
+		got, err := client.ListNetworkDependents(t.Context())
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, fixtureNetConsumer.id, got[0].ID())
+	})
+
+	t.Run("failed listing", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, mock.Anything).
+			Return(dockerClient.ContainerListResult{}, errors.New("daemon unavailable")).Once()
+
+		client := &Client{log: newTestLogger(t), api: api}
+
+		_, err := client.ListNetworkDependents(t.Context())
+		require.ErrorIs(t, err, errListContainersFailed)
+	})
+
+	// A container gone since the list is left out, while any other failure
+	// to read a network mode fails the listing.
+	t.Run("failed inspect of a missing network mode", func(t *testing.T) {
+		t.Parallel()
+
+		inspectErr := errors.New("daemon unavailable")
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, mock.Anything).
+			Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+				networkSummary("gone-id", "", dockerContainer.StateExited),
+				networkSummary(fixtureStopped.id, "", dockerContainer.StateExited),
+			}}, nil).Once()
+		api.EXPECT().ContainerInspect(mock.Anything, "gone-id", dockerClient.ContainerInspectOptions{}).
+			Return(dockerClient.ContainerInspectResult{}, notFoundError("No such container: gone-id")).Once()
+		api.EXPECT().ContainerInspect(mock.Anything, string(fixtureStopped.id), dockerClient.ContainerInspectOptions{}).
+			Return(dockerClient.ContainerInspectResult{}, inspectErr).Once()
+
+		client := &Client{log: newTestLogger(t), api: api}
+
+		_, err := client.ListNetworkDependents(t.Context())
+		require.ErrorIs(t, err, errListContainersFailed)
+		require.ErrorIs(t, err, inspectErr)
+	})
+}
+
+// networkSummary returns a container list entry with the given network mode
+// and state.
+//
+// Parameters:
+//   - id: Container ID.
+//   - mode: Network mode the list reports.
+//   - state: State the list reports.
+//
+// Returns:
+//   - dockerContainer.Summary: The list entry.
+func networkSummary(id container.ContainerID, mode string, state dockerContainer.ContainerState) dockerContainer.Summary {
+	summary := dockerContainer.Summary{ID: string(id), State: state}
+	summary.HostConfig.NetworkMode = mode
+
+	return summary
+}
+
 // TestCreateFailureNamedOnce verifies that a failed create, through
 // CreateContainer or StartContainer, returns the recreation's error without a
 // second prefix and is logged once, by the recreation.
@@ -2546,6 +2715,57 @@ func TestNegotiateDockerAPI_WaitsForDaemon(t *testing.T) {
 	})
 }
 
+// TestNegotiateDockerAPI_CallerContextEnds verifies that the wait for a daemon
+// that is not serving yet returns the caller's context error when that
+// context is canceled or its deadline passes first. A stop signal cancels the
+// process context.
+func TestNegotiateDockerAPI_CallerContextEnds(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// end ends the caller's context 10 seconds into the wait.
+		end     func(ctx context.Context) (context.Context, context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "canceled",
+			end: func(ctx context.Context) (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(ctx)
+				time.AfterFunc(10*time.Second, cancel)
+
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "deadline passes",
+			end: func(ctx context.Context) (context.Context, context.CancelFunc) {
+				return context.WithTimeout(ctx, 10*time.Second)
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				daemon := &startingDaemon{ready: time.Now().Add(75 * time.Second)}
+
+				ctx, cancel := tt.end(t.Context())
+				defer cancel()
+
+				cli, result, err := negotiateDockerAPI(ctx, newTestLogger(t), newStartingDaemonClient(t, daemon), nil)
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.NotNil(t, cli)
+				assert.Empty(t, result.APIVersion)
+			})
+		})
+	}
+}
+
 // TestGetCurrentWatchtowerContainer_Retries verifies how the inspect of the
 // running Watchtower container retries. A transient error is tried again
 // after 2 seconds, up to three attempts or until the caller's context ends.
@@ -2561,6 +2781,12 @@ func TestGetCurrentWatchtowerContainer_Retries(t *testing.T) {
 		name string
 		// deadline bounds the caller's context. Zero leaves it unbounded.
 		deadline time.Duration
+		// stopAfter cancels the caller's context after this long, as a stop
+		// signal does. Zero leaves it running.
+		stopAfter time.Duration
+		// stopDuringInspect cancels the caller's context while the first
+		// inspect runs, as a stop signal that arrives with its answer does.
+		stopDuringInspect bool
 		// ended is how the caller's context has already ended when the lookup
 		// starts, context.Canceled or context.DeadlineExceeded. The inspect then
 		// fails with its context's error, as the Docker client does. Nil leaves
@@ -2568,8 +2794,14 @@ func TestGetCurrentWatchtowerContainer_Retries(t *testing.T) {
 		ended error
 		// results are the inspect results in order. A nil error answers with
 		// the container.
-		results      []error
-		wantErr      error
+		results []error
+		wantErr error
+		// wantEnd is the context error the result also matches, when the
+		// caller's context ended the retries.
+		wantEnd error
+		// wantOwnError requires an error that does not match the caller's
+		// context error, since the context did not end the retries.
+		wantOwnError bool
 		wantAttempts int
 		wantWait     time.Duration
 	}{
@@ -2597,6 +2829,17 @@ func TestGetCurrentWatchtowerContainer_Retries(t *testing.T) {
 			deadline:     currentContainerInspectRetryDelay + time.Second,
 			results:      []error{transient, transient},
 			wantErr:      cerrdefs.ErrUnavailable,
+			wantEnd:      context.DeadlineExceeded,
+			wantAttempts: 2,
+			wantWait:     currentContainerInspectRetryDelay + time.Second,
+		},
+		{
+			// The stop arrives during the wait before the third attempt.
+			name:         "stop signal ends the retries",
+			stopAfter:    currentContainerInspectRetryDelay + time.Second,
+			results:      []error{transient, transient},
+			wantErr:      cerrdefs.ErrUnavailable,
+			wantEnd:      context.Canceled,
 			wantAttempts: 2,
 			wantWait:     currentContainerInspectRetryDelay + time.Second,
 		},
@@ -2624,6 +2867,15 @@ func TestGetCurrentWatchtowerContainer_Retries(t *testing.T) {
 			wantErr:      cerrdefs.ErrPermissionDenied,
 			wantAttempts: 1,
 		},
+		{
+			// The error ended the retries, not the stop that came with it.
+			name:              "error that waiting cannot fix stays its own when a stop arrives with it",
+			results:           []error{fmt.Errorf("inspect: %w", cerrdefs.ErrPermissionDenied)},
+			stopDuringInspect: true,
+			wantErr:           cerrdefs.ErrPermissionDenied,
+			wantOwnError:      true,
+			wantAttempts:      1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2633,14 +2885,29 @@ func TestGetCurrentWatchtowerContainer_Retries(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				api := newDockerAPI(t)
 
-				for _, result := range tt.results {
+				ctx := t.Context()
+
+				var cancel context.CancelFunc
+
+				if tt.stopDuringInspect {
+					ctx, cancel = context.WithCancel(ctx)
+					defer cancel()
+				}
+
+				for i, result := range tt.results {
 					var inspect dockerClient.ContainerInspectResult
 					if result == nil {
 						inspect.Container = sourceInspect("/watchtower", true, &dockerContainer.HostConfig{})
 					}
 
 					api.EXPECT().ContainerInspect(mock.Anything, testContainerID, dockerClient.ContainerInspectOptions{}).
-						Return(inspect, result).Once()
+						RunAndReturn(func(context.Context, string, dockerClient.ContainerInspectOptions) (dockerClient.ContainerInspectResult, error) {
+							if tt.stopDuringInspect && i == 0 {
+								cancel()
+							}
+
+							return inspect, result
+						}).Once()
 				}
 
 				if tt.ended != nil {
@@ -2650,14 +2917,15 @@ func TestGetCurrentWatchtowerContainer_Retries(t *testing.T) {
 						}).Once()
 				}
 
-				ctx := t.Context()
-
-				var cancel context.CancelFunc
-
 				switch {
 				case tt.deadline > 0:
 					ctx, cancel = context.WithTimeout(ctx, tt.deadline)
 					defer cancel()
+				case tt.stopAfter > 0:
+					ctx, cancel = context.WithCancel(ctx)
+					defer cancel()
+
+					time.AfterFunc(tt.stopAfter, cancel)
 				case errors.Is(tt.ended, context.Canceled):
 					ctx, cancel = context.WithCancel(ctx)
 					cancel()
@@ -2677,6 +2945,14 @@ func TestGetCurrentWatchtowerContainer_Retries(t *testing.T) {
 				if tt.wantErr != nil {
 					require.ErrorIs(t, err, tt.wantErr)
 					assert.Nil(t, current)
+
+					if tt.wantEnd != nil {
+						require.ErrorIs(t, err, tt.wantEnd)
+					}
+
+					if tt.wantOwnError {
+						require.NotErrorIs(t, err, ctx.Err())
+					}
 
 					return
 				}

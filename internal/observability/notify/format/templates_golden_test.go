@@ -94,9 +94,11 @@ var legacyTemplateMessages = []string{
 	logging.UpdateFailed,
 	logging.UpdateCheckFailed,
 	logging.ImagePullFailed,
+	logging.ContainerRebindFailed,
 	logging.EphemeralSelfUpdateStarting,
 	logging.OrchestratorCleanupFailed,
 	logging.ConfigNotRecreatable,
+	logging.ComposeContainerUninspected,
 }
 
 // Disk sizes used by the image-usage budget fixtures, in bytes.
@@ -216,6 +218,18 @@ func goldenEntryData(message string) map[string]any {
 			"container": "app",
 			"image":     "org/app:latest",
 			"error":     "pre-update command failed: exit code 1",
+		}
+	case logging.ContainerRebindFailed:
+		return map[string]any{
+			"container":         "torrent",
+			"image":             "org/torrent:latest",
+			"network_container": "vpn",
+			"error":             "failed to create container: Conflict. The container name \"/torrent\" is already in use",
+		}
+	case logging.ComposeContainerUninspected:
+		return map[string]any{
+			"container_id": "abcdef123456",
+			"error":        "failed to inspect container: daemon unavailable",
 		}
 	case logging.UnresolvedDependsOn:
 		return map[string]any{"container": "app", "depends_on": "missing-db"}

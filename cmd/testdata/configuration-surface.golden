@@ -116,6 +116,7 @@ environment variables:
   WATCHTOWER_WARN_ON_HEAD_FAILURE
   WT_ORCHESTRATOR_CLEANUP
   WT_ORCHESTRATOR_CONTAINER_CHAIN
+  WT_ORCHESTRATOR_NETWORK_CONTAINER
   WT_ORCHESTRATOR_NEW_IMAGE
   WT_ORCHESTRATOR_OLD_ID
   WT_ORCHESTRATOR_ORIGINAL_NAME
@@ -139,6 +140,7 @@ container labels:
   com.centurylinklabs.watchtower.git-repo
   com.centurylinklabs.watchtower.git-semver-policy
   com.centurylinklabs.watchtower.git-watch
+  com.centurylinklabs.watchtower.kept-volumes
   com.centurylinklabs.watchtower.lifecycle.gid
   com.centurylinklabs.watchtower.lifecycle.post-check
   com.centurylinklabs.watchtower.lifecycle.post-check-timeout

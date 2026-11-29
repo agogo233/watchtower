@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/fstest"
 	"testing/synctest"
 	"time"
 
-	"github.com/rs/zerolog"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,11 +29,13 @@ const (
 )
 
 // newNotifyUpgradeCommand returns a notify-upgrade command under a new root
-// command, configured only by args.
+// command, configured only by args. Its context is the test's context, as
+// Execute passes the process context down to it.
 func newNotifyUpgradeCommand(t *testing.T, args ...string) *cobra.Command {
 	t.Helper()
 
 	sub := &cobra.Command{Use: "notify-upgrade"}
+	sub.SetContext(t.Context())
 	newTestRootCommand(t, args...).AddCommand(sub)
 
 	return sub
@@ -74,10 +76,14 @@ func runNotifyUpgradeUntilTimeout(t *testing.T, args ...string) notifyUpgradeRun
 		cmd := newNotifyUpgradeCommand(t, args...)
 
 		synctest.Test(t, func(t *testing.T) {
+			// The wait selects on the context, so the context belongs to the
+			// bubble too. Otherwise the wait would not count as blocked.
+			cmd.SetContext(t.Context())
+
 			done := make(chan error, 1)
 
 			go func() {
-				_, err := runNotifyUpgradeE(cmd, nil, new(zerolog.Nop()))
+				err := newTestProcess(fstest.MapFS{}).runNotifyUpgrade(cmd, nil)
 				done <- err
 			}()
 
@@ -225,7 +231,7 @@ func TestNotifyUpgrade_Failures(t *testing.T) {
 
 			cmd := newNotifyUpgradeCommand(t, tt.args...)
 
-			_, err := runNotifyUpgradeE(cmd, nil, new(zerolog.Nop()))
+			err := newTestProcess(fstest.MapFS{}).runNotifyUpgrade(cmd, nil)
 			require.Error(t, err)
 
 			assert.Contains(t, err.Error(), tt.wantMessage)
@@ -247,8 +253,9 @@ func TestRunNotifyUpgrade_ExitsOnFailure(t *testing.T) {
 			"--notification-slack-hook-url", "https://hooks.slack.com/services/not-a-token",
 		)
 
-		proc := &process{log: logging.New(os.Stderr, logging.InfoLevel)}
-		proc.exit(cmd, proc.runNotifyUpgrade(cmd, nil))
+		proc := newTestProcess(fstest.MapFS{})
+		proc.log = logging.New(os.Stderr, logging.InfoLevel)
+		proc.exit(cmd.Context(), cmd, proc.runNotifyUpgrade(cmd, nil))
 
 		// The failure must end the process. Reaching here means it did not.
 		os.Exit(2)

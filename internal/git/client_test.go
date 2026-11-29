@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -30,12 +32,27 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/testutil/modelfixture"
 )
 
+// stubLister lists fixed refs, or fails with a fixed error.
 type stubLister struct {
 	refs []RemoteRef
 	err  error
 }
 
-func (s stubLister) List(context.Context, string) ([]RemoteRef, error) {
+// List returns the configured refs and error, or the context's error once it
+// has ended, as go-git's ls-remote does.
+//
+// Parameters:
+//   - ctx: Request context.
+//
+// Returns:
+//   - []RemoteRef: The configured refs.
+//   - error: The context's error, or the configured error.
+func (s stubLister) List(ctx context.Context, _ string) ([]RemoteRef, error) {
+	err := ctx.Err()
+	if err != nil {
+		return nil, err
+	}
+
 	return s.refs, s.err
 }
 
@@ -45,7 +62,6 @@ func testClient(t *testing.T, refs []RemoteRef) *Client {
 	nop := zerolog.Nop()
 	client := New(&nop, Options{})
 	client.lister = stubLister{refs: refs}
-	client.opts.Hosts = nil
 
 	return client
 }
@@ -322,14 +338,15 @@ func TestCheck_TagPolicyIgnoresNonSemver(t *testing.T) {
 	assert.False(t, none.Stale)
 }
 
-func TestNew_NilLogAndZeroTimeout(t *testing.T) {
+// TestNew_nilLog verifies that New builds a usable client without a logger.
+func TestNew_nilLog(t *testing.T) {
 	t.Parallel()
 
 	client := New(nil, Options{})
 	require.NotNil(t, client)
 	require.NotNil(t, client.log)
 	assert.NotNil(t, client.lister)
-	assert.Equal(t, defaultGitTimeout, client.http.Timeout)
+	assert.NotNil(t, client.http)
 }
 
 func TestCheck_NilClient(t *testing.T) {
@@ -468,11 +485,24 @@ func TestCheck_MismatchedGitHostUsesLister(t *testing.T) {
 	assert.Equal(t, "abc1111", got.Commit)
 }
 
+// TestLookupAPIHostMatch verifies that a git-host origin on the clone host is
+// classified by probing it, and that an origin on another host is ignored
+// without a probe.
 func TestLookupAPIHostMatch(t *testing.T) {
 	t.Parallel()
 
-	client := testClient(t, nil)
-	client.opts.Hosts = map[string]string{"git.example.com": provider.Gitea}
+	var probes atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/gitea/api/v1/version", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"version":"1.22.0"}`))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		probes.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	client := newDetectClient(t, mux)
 
 	kind, origin, ok := client.lookupAPI(t.Context(), "git.example.com", "https://git.example.com:3000/gitea")
 	require.True(t, ok)
@@ -481,6 +511,70 @@ func TestLookupAPIHostMatch(t *testing.T) {
 
 	_, _, ok = client.lookupAPI(t.Context(), "git.example.com", "https://evil.example")
 	assert.False(t, ok)
+	assert.Zero(t, probes.Load())
+}
+
+// TestCheck_stalledAPI verifies that a provider API request that never
+// receives a response leaves ls-remote time to resolve the check within the
+// Git timeout.
+//
+// The cases cover an exact ref and a tag policy on github.com, plus an exact
+// ref on a self-hosted host named by a git-host label.
+func TestCheck_stalledAPI(t *testing.T) {
+	t.Parallel()
+
+	refs := []RemoteRef{
+		{Name: "refs/heads/main", Hash: "newcommit"},
+		{Name: "refs/tags/v1.0.0", Hash: "oldcommit"},
+		{Name: "refs/tags/v1.0.1", Hash: "newcommit"},
+	}
+
+	tests := []struct {
+		name    string
+		request CheckRequest
+		wantTag string
+	}{
+		{
+			name:    "self-hosted exact ref",
+			request: CheckRequest{Repo: "https://git.example.com/org/app.git", Host: "https://git.example.com:3000", LastCommit: "oldcommit"},
+		},
+		{
+			name:    "github.com exact ref",
+			request: CheckRequest{Repo: "https://github.com/org/app.git", LastCommit: "oldcommit"},
+		},
+		{
+			name:    "github.com tag policy",
+			request: CheckRequest{Repo: "https://github.com/org/app.git", Policy: semver.PolicyPatch, LastTag: "v1.0.0", LastCommit: "oldcommit"},
+			wantTag: "v1.0.1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				var apiRequests atomic.Int32
+
+				nop := zerolog.Nop()
+				client := New(&nop, Options{})
+				client.lister = stubLister{refs: refs}
+				client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					apiRequests.Add(1)
+					<-req.Context().Done()
+
+					return nil, req.Context().Err()
+				})
+
+				got, err := client.Check(t.Context(), tt.request)
+				require.NoError(t, err)
+				assert.Positive(t, apiRequests.Load())
+				assert.True(t, got.Stale)
+				assert.Equal(t, "newcommit", got.Commit)
+				assert.Equal(t, tt.wantTag, got.Tag)
+			})
+		})
+	}
 }
 
 func TestCheck_TagPolicyNoStampSelectsHighest(t *testing.T) {
@@ -1105,169 +1199,6 @@ func githubTagsAt(ctx context.Context, client *Client, base, owner, repo string)
 	return tags, true, nil
 }
 
-func TestProviderKindUnknownUsesGoGit(t *testing.T) {
-	t.Parallel()
-
-	assert.Empty(t, provider.ResolveHostKind("git.unknown.example", nil))
-	assert.Equal(t, provider.Gitea, provider.ResolveHostKind("git.example.com", map[string]string{
-		"git.example.com": provider.Forgejo,
-	}))
-	assert.Equal(t, provider.GitHub, provider.ResolveHostKind("github.com", nil))
-	assert.Equal(t, provider.GitLab, provider.ResolveHostKind("gitlab.com", nil))
-	assert.Equal(t, provider.Gitea, provider.ResolveHostKind("codeberg.org", nil))
-	assert.Equal(t, provider.GitHub, provider.ResolveHostKind("github.company.com", map[string]string{
-		"github.company.com": provider.GitHub,
-	}))
-}
-
-func TestClassifyHostsDetectsProviders(t *testing.T) {
-	t.Parallel()
-
-	t.Run("gitea", func(t *testing.T) {
-		t.Parallel()
-
-		mux := http.NewServeMux()
-		mux.HandleFunc("/api/v1/version", func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]string{"version": "1.22.0"})
-		})
-
-		srv := httptest.NewServer(mux)
-		t.Cleanup(srv.Close)
-
-		nop := zerolog.Nop()
-		client := New(&nop, Options{})
-		client.http = rewriteHostClient(srv)
-
-		got := client.ClassifyHosts(t.Context(), []url.URL{httpsOrigin("git.example.com")})
-		assert.Equal(t, provider.Gitea, got["git.example.com"])
-	})
-
-	t.Run("gitlab", func(t *testing.T) {
-		t.Parallel()
-
-		mux := http.NewServeMux()
-		mux.HandleFunc("/api/v4/metadata", func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"version":    "16.8.1",
-				"revision":   "cbe7d4e7",
-				"enterprise": false,
-			})
-		})
-
-		srv := httptest.NewServer(mux)
-		t.Cleanup(srv.Close)
-
-		nop := zerolog.Nop()
-		client := New(&nop, Options{})
-		client.http = rewriteHostClient(srv)
-
-		got := client.ClassifyHosts(t.Context(), []url.URL{httpsOrigin("gitlab.internal")})
-		assert.Equal(t, provider.GitLab, got["gitlab.internal"])
-	})
-
-	t.Run("github enterprise", func(t *testing.T) {
-		t.Parallel()
-
-		mux := http.NewServeMux()
-		mux.HandleFunc("/api/v3", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("X-Github-Request-Id", "abc123")
-			w.WriteHeader(http.StatusOK)
-		})
-
-		srv := httptest.NewServer(mux)
-		t.Cleanup(srv.Close)
-
-		nop := zerolog.Nop()
-		client := New(&nop, Options{})
-		client.http = rewriteHostClient(srv)
-
-		got := client.ClassifyHosts(t.Context(), []url.URL{httpsOrigin("github.company.com")})
-		assert.Equal(t, provider.GitHub, got["github.company.com"])
-	})
-
-	t.Run("path prefix", func(t *testing.T) {
-		t.Parallel()
-
-		mux := http.NewServeMux()
-		mux.HandleFunc("/gitlab/api/v4/metadata", func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"version":  "16.8.1",
-				"revision": "abc",
-			})
-		})
-
-		srv := httptest.NewServer(mux)
-		t.Cleanup(srv.Close)
-
-		nop := zerolog.Nop()
-		client := New(&nop, Options{})
-		client.http = rewriteHostClient(srv)
-
-		origin := url.URL{Scheme: "https", Host: "git.example.com", Path: "/gitlab"}
-		got := client.ClassifyHosts(t.Context(), []url.URL{origin})
-		assert.Equal(t, provider.GitLab, got["git.example.com"])
-		assert.Equal(t, "https://git.example.com/gitlab/api/v4/projects/group%2Fapp/repository/commits/main",
-			joinEscaped(client.gitlabAPIAt(url.URL{}, "git.example.com"), "projects", "group/app", "repository", "commits", "main").String())
-	})
-
-	t.Run("unauthorized without fingerprint", func(t *testing.T) {
-		t.Parallel()
-
-		mux := http.NewServeMux()
-		mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusUnauthorized)
-		})
-
-		srv := httptest.NewServer(mux)
-		t.Cleanup(srv.Close)
-
-		nop := zerolog.Nop()
-		client := New(&nop, Options{})
-		client.http = rewriteHostClient(srv)
-
-		got := client.ClassifyHosts(t.Context(), []url.URL{httpsOrigin("git.unknown.example")})
-		assert.Empty(t, got["git.unknown.example"])
-	})
-
-	t.Run("unknown", func(t *testing.T) {
-		t.Parallel()
-
-		srv := httptest.NewServer(http.NewServeMux())
-		t.Cleanup(srv.Close)
-
-		nop := zerolog.Nop()
-		client := New(&nop, Options{})
-		client.http = rewriteHostClient(srv)
-
-		got := client.ClassifyHosts(t.Context(), []url.URL{httpsOrigin("git.unknown.example")})
-		assert.Empty(t, got["git.unknown.example"])
-	})
-
-	t.Run("skips built-in", func(t *testing.T) {
-		t.Parallel()
-
-		nop := zerolog.Nop()
-		client := New(&nop, Options{})
-
-		got := client.ClassifyHosts(t.Context(), []url.URL{httpsOrigin("github.com")})
-		assert.NotContains(t, got, "github.com")
-	})
-}
-
-func TestGitHubAPIURL(t *testing.T) {
-	t.Parallel()
-
-	nop := zerolog.Nop()
-	client := New(&nop, Options{})
-
-	assert.Equal(t, "https://api.github.com/repos/org/app", client.githubAPIAt(url.URL{}, "github.com", "repos", "org", "app").String())
-	assert.Equal(t, "https://github.company.com/api/v3/repos/org/app", client.githubAPIAt(url.URL{}, "github.company.com", "repos", "org", "app").String())
-}
-
-func httpsOrigin(host string) url.URL {
-	return url.URL{Scheme: "https", Host: host}
-}
-
 func TestSplitRepo(t *testing.T) {
 	t.Parallel()
 
@@ -1316,12 +1247,12 @@ func TestGitHubRefTriesTagsAfterMissingBranch(t *testing.T) {
 	client := New(&nop, Options{})
 	client.http = rewriteHostClient(srv)
 
-	resolved, found, err := client.githubRef(t.Context(), "github.com", url.URL{}, "org", "app", "heads/v1.2.3")
+	resolved, found, err := client.githubRef(t.Context(), "github.com", originOf("github.com"), "org", "app", "heads/v1.2.3")
 	require.NoError(t, err)
 	assert.False(t, found)
 	assert.Empty(t, resolved.Hash)
 
-	resolved, found, err = client.githubRef(t.Context(), "github.com", url.URL{}, "org", "app", "tags/v1.2.3")
+	resolved, found, err = client.githubRef(t.Context(), "github.com", originOf("github.com"), "org", "app", "tags/v1.2.3")
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, "tagcommit", resolved.Hash)
@@ -1353,7 +1284,7 @@ func TestGitHubTagsFollowsLinkHeader(t *testing.T) {
 	client := New(&nop, Options{})
 	client.http = rewriteHostClient(srv)
 
-	tags, ok, err := client.githubTags(t.Context(), "github.com", url.URL{}, "org", "app")
+	tags, ok, err := client.githubTags(t.Context(), "github.com", originOf("github.com"), "org", "app")
 	require.NoError(t, err)
 	assert.True(t, ok)
 	require.Len(t, tags, 2)

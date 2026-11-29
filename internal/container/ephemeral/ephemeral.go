@@ -22,22 +22,30 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
 )
 
-// Environment variable keys used by the ephemeral orchestrator.
+// Environment variable keys the old Watchtower passes to its orchestrator.
+// The orchestrator reads them through these constants, so both sides of the
+// handoff share one spelling.
 const (
-	// orchestratorOldIDEnv is the environment variable key for the old container ID.
-	orchestratorOldIDEnv = "WT_ORCHESTRATOR_OLD_ID"
-	// orchestratorNewImageEnv is the environment variable key for the new image reference.
-	// The orchestrator pins the replacement's create config to this image.
-	orchestratorNewImageEnv = "WT_ORCHESTRATOR_NEW_IMAGE"
-	// orchestratorOriginalNameEnv is the environment variable key for the original container name.
-	orchestratorOriginalNameEnv = "WT_ORCHESTRATOR_ORIGINAL_NAME"
-	// orchestratorContainerChainEnv is the environment variable key for the container chain label.
-	orchestratorContainerChainEnv = "WT_ORCHESTRATOR_CONTAINER_CHAIN"
-	// orchestratorCleanupEnv is the environment variable key for old-image cleanup.
-	orchestratorCleanupEnv = "WT_ORCHESTRATOR_CLEANUP"
-	// orchestratorCleanupTimeout is the timeout for cleanup operations on failed orchestrator creation.
-	orchestratorCleanupTimeout = 5 * time.Second
+	// OrchestratorOldIDEnv holds the old container's full ID.
+	OrchestratorOldIDEnv = "WT_ORCHESTRATOR_OLD_ID"
+	// OrchestratorNewImageEnv holds the image reference the replacement is
+	// created from.
+	OrchestratorNewImageEnv = "WT_ORCHESTRATOR_NEW_IMAGE"
+	// OrchestratorOriginalNameEnv holds the name the replacement takes over.
+	OrchestratorOriginalNameEnv = "WT_ORCHESTRATOR_ORIGINAL_NAME"
+	// OrchestratorContainerChainEnv holds the container chain label.
+	OrchestratorContainerChainEnv = "WT_ORCHESTRATOR_CONTAINER_CHAIN"
+	// OrchestratorCleanupEnv holds whether the old image is removed after the
+	// handoff.
+	OrchestratorCleanupEnv = "WT_ORCHESTRATOR_CLEANUP"
+	// OrchestratorNetworkContainerEnv holds the name or ID of the container
+	// whose network namespace the old container joins, empty when it has a
+	// network of its own.
+	OrchestratorNetworkContainerEnv = "WT_ORCHESTRATOR_NETWORK_CONTAINER"
 )
+
+// orchestratorCleanupTimeout is the timeout for cleanup operations on failed orchestrator creation.
+const orchestratorCleanupTimeout = 5 * time.Second
 
 // Docker connection environment variable keys.
 const (
@@ -87,7 +95,10 @@ var (
 type dockerConnectionConfig struct {
 	// Host is the DOCKER_HOST value (e.g., "unix:///var/run/docker.sock", "tcp://host:2375").
 	Host string
-	// TLSVerify indicates whether TLS verification is enabled ("1" or empty).
+	// TLSVerify is the source container's DOCKER_TLS_VERIFY value.
+	//
+	// A non-empty value is forwarded unchanged for the orchestrator's settings
+	// to read. An empty or unset value is not forwarded.
 	TLSVerify string
 	// CertPath is the path to TLS certificates for remote connections.
 	CertPath string
@@ -148,7 +159,7 @@ func CreateOrchestrator(
 	clog.Debug().
 		Str("docker_host", connConfig.Host).
 		Bool("is_local", connConfig.IsLocal).
-		Bool("tls_verify", connConfig.TLSVerify != "").
+		Str("tls_verify", connConfig.TLSVerify).
 		Str("api_version", connConfig.APIVersion).
 		Msg("Extracted Docker connection configuration")
 
@@ -207,15 +218,14 @@ func CreateOrchestrator(
 			Err(err).
 			Msg("Failed to start ephemeral orchestrator container")
 
-		// Attempt cleanup of the created but not-started container.
-		// Use a fresh context so cleanup can proceed even if the original ctx is cancelled.
+		// Remove the created but not-started container. The cleanup ignores
+		// the caller's cancellation, so it still runs when ctx ends.
 		ctxCleanup, cancelCleanup := context.WithTimeout(
-			context.Background(),
+			context.WithoutCancel(ctx),
 			orchestratorCleanupTimeout,
 		)
 		defer cancelCleanup()
 
-		//nolint:contextcheck // Fresh context intentional for cleanup to survive parent cancellation.
 		_, cleanupErr := api.ContainerRemove(
 			ctxCleanup,
 			resp.ID,
@@ -320,7 +330,8 @@ func removeLeftoverOrchestrator(
 //   - Forwards Docker connection environment variables (DOCKER_HOST, DOCKER_TLS_VERIFY,
 //     DOCKER_CERT_PATH, DOCKER_API_VERSION) to maintain connection parity with the source
 //   - Sets the orchestrator label for identification
-//   - Omits the watchtower label and scope label to avoid excess instance detection
+//   - Sets no scope label. The Watchtower label still comes from the image, so
+//     the orchestrator label is what tells it apart from Watchtower instances
 //
 // Parameters:
 //   - sourceContainer: Current Watchtower container.
@@ -340,11 +351,12 @@ func buildOrchestratorConfig(
 ) *dockerContainer.Config {
 	// Build the environment variables with orchestrator-specific values.
 	env := []string{
-		fmt.Sprintf("%s=%s", orchestratorOldIDEnv, sourceContainer.ID()),
-		fmt.Sprintf("%s=%s", orchestratorNewImageEnv, newImage),
-		fmt.Sprintf("%s=%s", orchestratorOriginalNameEnv, sourceContainer.Name()),
-		fmt.Sprintf("%s=%s", orchestratorContainerChainEnv, containerChain),
-		fmt.Sprintf("%s=%t", orchestratorCleanupEnv, cleanup),
+		fmt.Sprintf("%s=%s", OrchestratorOldIDEnv, sourceContainer.ID()),
+		fmt.Sprintf("%s=%s", OrchestratorNewImageEnv, newImage),
+		fmt.Sprintf("%s=%s", OrchestratorOriginalNameEnv, sourceContainer.Name()),
+		fmt.Sprintf("%s=%s", OrchestratorContainerChainEnv, containerChain),
+		fmt.Sprintf("%s=%t", OrchestratorCleanupEnv, cleanup),
+		fmt.Sprintf("%s=%s", OrchestratorNetworkContainerEnv, sourceContainer.NetworkContainer()),
 	}
 
 	// Forward Docker connection environment variables to maintain parity with the source.
@@ -359,7 +371,8 @@ func buildOrchestratorConfig(
 		Cmd:   []string{"--self-update-orchestrator"},
 		Env:   env,
 		Labels: map[string]string{
-			// Orchestrator label only — watchtower label omitted to avoid excess instance detection.
+			// The image adds the Watchtower label, and this one tells the
+			// orchestrator apart from Watchtower instances.
 			labels.EphemeralOrchestrator: "true",
 		},
 	}
@@ -476,12 +489,12 @@ func socketBindForPath(sourceHostConfig *dockerContainer.HostConfig, socketPath 
 
 	if sourceHostConfig != nil {
 		for _, bind := range sourceHostConfig.Binds {
-			_, containerPath, ok := parseBindMount(bind)
+			parsed, ok := container.ParseBind(bind)
 			if !ok {
 				continue
 			}
 
-			containerPath = path.Clean(containerPath)
+			containerPath := path.Clean(parsed.Destination)
 
 			provides := containerPath == cleanSocket ||
 				strings.HasPrefix(cleanSocket, strings.TrimSuffix(containerPath, "/")+"/")
@@ -800,9 +813,7 @@ func prepareTLSCertBinds(
 	tlsFiles := []string{"ca.pem", "cert.pem", "key.pem"}
 
 	for _, bind := range sourceHostConfig.Binds {
-		// Parse the bind mount string, stripping mount options (e.g., :ro, :rw)
-		// from the container path to ensure correct path comparisons.
-		hostPath, containerPath, ok := parseBindMount(bind)
+		parsed, ok := container.ParseBind(bind)
 		if !ok {
 			continue
 		}
@@ -810,8 +821,8 @@ func prepareTLSCertBinds(
 		// Check if this bind mount is for TLS certificates.
 		// We check if the container path matches or is a parent of the cert path.
 		for _, tlsFile := range tlsFiles {
-			if strings.Contains(containerPath, tlsFile) ||
-				strings.Contains(hostPath, tlsFile) {
+			if strings.Contains(parsed.Destination, tlsFile) ||
+				strings.Contains(parsed.Source, tlsFile) {
 				certBinds = append(certBinds, bind)
 
 				break
@@ -819,8 +830,8 @@ func prepareTLSCertBinds(
 		}
 
 		// Also check if the entire cert directory is mounted.
-		if certPath != "" && (containerPath == certPath ||
-			strings.HasPrefix(containerPath, certPath+"/")) {
+		if certPath != "" && (parsed.Destination == certPath ||
+			strings.HasPrefix(parsed.Destination, certPath+"/")) {
 			// Avoid duplicates.
 			if !containsBind(certBinds, bind) {
 				certBinds = append(certBinds, bind)
@@ -829,56 +840,6 @@ func prepareTLSCertBinds(
 	}
 
 	return certBinds
-}
-
-// parseBindMount parses a bind mount string in "host_path:container_path[:options]" format.
-//
-// Parameters:
-//   - bind: The bind mount string to parse.
-//
-// Returns:
-//   - string: The host-side path.
-//   - string: The container-side path (without mount options).
-//   - bool: True if parsing succeeded.
-func parseBindMount(bind string) (string, string, bool) {
-	// Detect Windows drive-letter pattern (e.g., "C:" where len >= 2 and second rune is ':').
-	// In that case, locate the separator colon after the drive-letter (index > 1).
-	// Otherwise, use the first ':' as the separator.
-	var sepIdx int
-
-	if len(bind) >= 2 && bind[1] == ':' {
-		// Windows drive-letter detected.
-		// Find separator after drive letter.
-		sepIdx = strings.Index(bind[2:], ":")
-		if sepIdx != -1 {
-			sepIdx += 2 // adjust for offset into bind[2:]
-		}
-	} else {
-		sepIdx = strings.Index(bind, ":")
-	}
-
-	if sepIdx == -1 {
-		return "", "", false
-	}
-
-	hostPath := bind[:sepIdx]
-	containerAndOpts := bind[sepIdx+1:]
-
-	// Both parts must be non-empty.
-	if hostPath == "" || containerAndOpts == "" {
-		return "", "", false
-	}
-
-	// Strip mount options (e.g., :ro, :rw) from the container path.
-	// Format is "host:container[:options]" where options come after a third colon.
-	containerPath, _, _ := strings.Cut(containerAndOpts, ":")
-
-	// Container path must be non-empty after stripping options.
-	if containerPath == "" {
-		return "", "", false
-	}
-
-	return hostPath, containerPath, true
 }
 
 // containsBind checks if a bind mount string is already present in the slice.

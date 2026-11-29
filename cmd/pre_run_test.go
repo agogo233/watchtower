@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"slices"
@@ -25,6 +24,7 @@ import (
 	mockCmd "github.com/nicholas-fedor/watchtower/cmd/mocks"
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	containerClient "github.com/nicholas-fedor/watchtower/internal/container/client"
+	"github.com/nicholas-fedor/watchtower/internal/container/ephemeral"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
 	"github.com/nicholas-fedor/watchtower/internal/settings"
 	dockerConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/docker"
@@ -58,18 +58,24 @@ func cgroupWithSelf() string {
 	return "12:memory:/docker/" + string(selfID) + "\n"
 }
 
-// setPreRunState prepares the process state preRun reads and writes, and
-// restores it when the test ends. newClient returns client, self container ID
-// detection reads only detection, and the Docker variables preRun reads and
-// sets are cleared and restored.
-func setPreRunState(t *testing.T, client DockerClient, detection selfDetection) {
+// newPreRunProcess returns a test process for preRun, holding only what
+// Execute sets before preRun runs.
+//
+// Its client factory returns client, and self container ID detection reads
+// only detection. When detection includes mountinfo, detection's inspect of
+// the container mountinfo names returns a Watchtower container unless an
+// inspect the test expected earlier matches it. The Docker variables preRun
+// reads and sets are cleared and restored when the test ends.
+//
+// Parameters:
+//   - t: Test that owns the process.
+//   - client: Docker client the process's client factory returns.
+//   - detection: Files self container ID detection reads.
+//
+// Returns:
+//   - *process: The process to run preRun with.
+func newPreRunProcess(t *testing.T, client *mockCmd.MockDockerClient, detection selfDetection) *process {
 	t.Helper()
-
-	setRunState(t, runTestState{})
-
-	savedNewClient := newClient
-
-	t.Cleanup(func() { newClient = savedNewClient })
 
 	// io/fs paths are relative to the root, so the absolute paths drop their
 	// leading slash.
@@ -84,17 +90,26 @@ func setPreRunState(t *testing.T, client DockerClient, detection selfDetection) 
 
 	if detection.mountinfo != "" {
 		writeFile("/proc/self/mountinfo", detection.mountinfo)
+		client.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, selfID).
+			Return(selfContainer("/watchtower", ""), nil).Maybe()
 	}
 
 	if detection.cgroup != "" {
 		writeFile(fmt.Sprintf("/proc/%d/cgroup", os.Getpid()), detection.cgroup)
 	}
 
-	setProcessFs(t, fsys)
-
-	newClient = func(context.Context, *zerolog.Logger, containerClient.ClientOptions) (DockerClient, error) {
+	proc := newTestProcess(fsys)
+	proc.newClient = func(context.Context, *zerolog.Logger, containerClient.ClientOptions) (DockerClient, error) {
 		return client, nil
 	}
+
+	// preRun creates the notifier, except for a health check or a startup that
+	// fails first.
+	t.Cleanup(func() {
+		if proc.notifier != nil {
+			proc.notifier.Close()
+		}
+	})
 
 	for _, key := range []string{"HOSTNAME", "DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_API_VERSION", "DOCKER_CERT_PATH"} {
 		t.Setenv(key, "")
@@ -105,21 +120,7 @@ func setPreRunState(t *testing.T, client DockerClient, detection selfDetection) 
 		t.Setenv("HOSTNAME", detection.hostname)
 	}
 
-	// preRun replaces the notifier with one hooked to its logger, except for a
-	// health check.
-	t.Cleanup(func() { notifier.Close() })
-}
-
-// setProcessFs replaces the filesystem that holds the container marker files
-// and the /proc files read by self container ID detection, and restores it
-// when the test ends.
-func setProcessFs(t *testing.T, fsys fs.FS) {
-	t.Helper()
-
-	saved := processFs
-	processFs = fsys
-
-	t.Cleanup(func() { processFs = saved })
+	return proc
 }
 
 // selfContainer returns the Watchtower container preRun detects, with the
@@ -235,10 +236,13 @@ func TestPreRun_SelfDetection(t *testing.T) {
 			args:      []string{"--scope", "prod"},
 			detection: selfDetection{mountinfo: mountinfoWithSelf()},
 			setup: func(client *mockCmd.MockDockerClient) {
+				// Detection's inspect has a deadline, and preRun's own
+				// inspect of a container detection could not read has none.
+				client.EXPECT().GetCurrentWatchtowerContainer(withDeadline, selfID).Return(nil, errRunTestDocker).Once()
 				client.EXPECT().GetCurrentWatchtowerContainer(withoutDeadline, selfID).Return(nil, errRunTestDocker)
 			},
 			wantID:      selfID,
-			wantCalls:   []string{"GetCurrentWatchtowerContainer cccccccccccc"},
+			wantCalls:   []string{"GetCurrentWatchtowerContainer cccccccccccc", "GetCurrentWatchtowerContainer cccccccccccc"},
 			wantWarning: "Could not inspect Watchtower's own container",
 			wantError:   errRunTestDocker.Error(),
 		},
@@ -255,7 +259,7 @@ func TestPreRun_SelfDetection(t *testing.T) {
 					Return(nil, fmt.Errorf("inspect: %w", context.DeadlineExceeded))
 			},
 			wantID:      selfID,
-			wantCalls:   []string{"GetCurrentWatchtowerContainer cccccccccccc"},
+			wantCalls:   []string{"GetCurrentWatchtowerContainer cccccccccccc", "GetCurrentWatchtowerContainer cccccccccccc"},
 			wantWarning: "Could not inspect Watchtower's own container",
 			wantError:   context.DeadlineExceeded.Error(),
 		},
@@ -269,7 +273,7 @@ func TestPreRun_SelfDetection(t *testing.T) {
 				client.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, selfID).
 					Return(nil, fmt.Errorf("inspect: %w", cerrdefs.ErrNotFound))
 			},
-			wantCalls:   []string{"GetCurrentWatchtowerContainer cccccccccccc"},
+			wantCalls:   []string{"GetCurrentWatchtowerContainer cccccccccccc", "GetCurrentWatchtowerContainer cccccccccccc"},
 			wantUnknown: true,
 			wantWarning: "Could not identify Watchtower's own container",
 			wantError:   cerrdefs.ErrNotFound.Error(),
@@ -299,14 +303,12 @@ func TestPreRun_SelfDetection(t *testing.T) {
 				tt.setup(mockClient)
 			}
 
-			setPreRunState(t, mockClient, tt.detection)
-
-			fixtureNotifier := notifier
+			proc := newPreRunProcess(t, mockClient, tt.detection)
 
 			readStderr := captureStderr(t)
 			args := slices.Concat(tt.args, []string{"--log-level", "warn", "--log-format", "logfmt"})
 
-			require.NoError(t, newRunProcess().preRun(newTestRootCommand(t, args...), nil))
+			require.NoError(t, proc.preRun(newTestRootCommand(t, args...), nil))
 
 			logOutput := readStderr()
 			if tt.wantWarning == "" {
@@ -317,16 +319,16 @@ func TestPreRun_SelfDetection(t *testing.T) {
 				assert.Contains(t, logOutput, tt.wantError)
 			}
 
-			assert.Equal(t, tt.wantID, currentWatchtowerContainerID)
-			assert.Equal(t, tt.wantUnknown, currentWatchtowerContainerUnknown)
-			assert.Equal(t, tt.wantName, containerName(currentWatchtowerContainer))
+			assert.Equal(t, tt.wantID, proc.currentContainerID)
+			assert.Equal(t, tt.wantUnknown, proc.currentContainerUnknown())
+			assert.Equal(t, tt.wantName, containerName(proc.currentContainer))
 			assert.Equal(t, tt.wantCalls, runCalls(mockClient))
-			assert.Same(t, mockClient, client, "preRun uses the client from newClient")
+			assert.Same(t, mockClient, proc.client, "preRun uses the client from the client factory")
 
 			if slices.Contains(tt.args, "--health-check") {
-				assert.Same(t, fixtureNotifier, notifier, "preRun sets up no notifications")
+				assert.Nil(t, proc.notifier, "preRun sets up no notifications")
 			} else {
-				assert.NotSame(t, fixtureNotifier, notifier, "preRun creates its own notifier")
+				assert.NotNil(t, proc.notifier, "preRun creates the notifier")
 			}
 		})
 	}
@@ -371,17 +373,17 @@ func containerName(c *container.Container) string {
 // exports them to the environment, where Compose rebuilds read them.
 func TestPreRun_Configuration(t *testing.T) {
 	mockClient := mockCmd.NewMockDockerClient(t)
-	setPreRunState(t, mockClient, selfDetection{})
+	proc := newPreRunProcess(t, mockClient, selfDetection{})
 
 	var gotOpts containerClient.ClientOptions
 
-	newClient = func(_ context.Context, _ *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error) {
+	proc.newClient = func(_ context.Context, _ *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error) {
 		gotOpts = opts
 
 		return mockClient, nil
 	}
 
-	require.NoError(t, newRunProcess().preRun(newTestRootCommand(t,
+	require.NoError(t, proc.preRun(newTestRootCommand(t,
 		"--scope", "prod",
 		"--host", "tcp://docker.example.com:2376",
 		"--tlsverify",
@@ -389,7 +391,7 @@ func TestPreRun_Configuration(t *testing.T) {
 		"--cert-path", "/certs",
 	), nil))
 
-	assert.Equal(t, "prod", appCfg.Filter.Scope)
+	assert.Equal(t, "prod", proc.cfg.Filter.Scope)
 	assert.Equal(t, dockerConfig.Docker{
 		Host:       "tcp://docker.example.com:2376",
 		TLSVerify:  true,
@@ -412,22 +414,21 @@ func TestPreRun_loadsSettingsOnce(t *testing.T) {
 	mockClient.EXPECT().GetVersion().Return("1.47")
 	mockClient.EXPECT().ListContainers(mock.Anything, withFilter).Return(nil, nil)
 
-	setPreRunState(t, mockClient, selfDetection{})
+	proc := newPreRunProcess(t, mockClient, selfDetection{})
 
 	// Outside a container, so the run has no restart policy to disable.
-	processID = func() int { return 4242 }
+	proc.pid = func() int { return 4242 }
 
 	readStderr := captureStderr(t)
-	proc := newRunProcess()
 
 	require.NoError(t, newExecuteCommand(t, proc,
 		"--run-once", "--monitor-only", "--no-pull", "--notification-url", "logger://", "web",
 	).Execute())
 
 	// Closing the notifier sends what it still holds.
-	notifier.Close()
+	proc.notifier.Close()
 
-	assert.Equal(t, []string{"web"}, appCfg.Filter.Names)
+	assert.Equal(t, []string{"web"}, proc.cfg.Filter.Names)
 	assert.Equal(t, 1, strings.Count(readStderr(), "Combining monitor-only and no-pull might result in no updates"))
 }
 
@@ -446,18 +447,18 @@ func TestPreRun_scopeLabel(t *testing.T) {
 	mockClient.EXPECT().ListLabeledContainers(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 	mockClient.EXPECT().SetRestartPolicy(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
-	setPreRunState(t, mockClient, selfDetection{mountinfo: mountinfoWithSelf()})
+	proc := newPreRunProcess(t, mockClient, selfDetection{mountinfo: mountinfoWithSelf()})
 
-	require.NoError(t, newExecuteCommand(t, newRunProcess(), "--run-once", "--log-level", "error").Execute())
+	require.NoError(t, newExecuteCommand(t, proc, "--run-once", "--log-level", "error").Execute())
 
-	assert.Equal(t, "prod", appCfg.Filter.Scope)
-	assert.Equal(t, "Only checking containers in scope prod", appCfg.Filter.Desc)
+	assert.Equal(t, "prod", proc.cfg.Filter.Scope)
+	assert.Equal(t, "Only checking containers in scope prod", proc.cfg.Filter.Desc)
 
 	inScope := runFixtureContainer("a1a1", "/app", "2026-10-01T12:00:00Z", map[string]string{scopeLabelKey: "prod"})
 	unscoped := runFixtureContainer("b2b2", "/other", "2026-10-01T12:00:00Z", nil)
 
-	assert.True(t, appCfg.Filter.Predicate(inScope), "a container in the label's scope is selected")
-	assert.False(t, appCfg.Filter.Predicate(unscoped), "a container without a scope is not selected")
+	assert.True(t, proc.cfg.Filter.Predicate(inScope), "a container in the label's scope is selected")
+	assert.False(t, proc.cfg.Filter.Predicate(unscoped), "a container without a scope is not selected")
 }
 
 // TestPreRun_RegistryTLSSettings verifies that the container client and the
@@ -509,11 +510,11 @@ func TestPreRun_RegistryTLSSettings(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mockClient := mockCmd.NewMockDockerClient(t)
-			setPreRunState(t, mockClient, selfDetection{})
+			proc := newPreRunProcess(t, mockClient, selfDetection{})
 
 			var clientOptions containerClient.ClientOptions
 
-			newClient = func(_ context.Context, _ *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error) {
+			proc.newClient = func(_ context.Context, _ *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error) {
 				clientOptions = opts
 
 				return mockClient, nil
@@ -525,11 +526,11 @@ func TestPreRun_RegistryTLSSettings(t *testing.T) {
 				t.Setenv(key, value)
 			}
 
-			require.NoError(t, newRunProcess().preRun(cmd, nil))
+			require.NoError(t, proc.preRun(cmd, nil))
 
 			assert.Equal(t, tt.wantSkip, clientOptions.Registry.TLSSkip)
 			assert.Equal(t, tt.wantMinVersion, clientOptions.Registry.TLSMinVersion)
-			assert.Equal(t, clientOptions.Registry, appCfg.UpdateParams(settings.RunOverrides{}).Registry)
+			assert.Equal(t, clientOptions.Registry, proc.cfg.UpdateParams(settings.RunOverrides{}).Registry)
 		})
 	}
 }
@@ -579,7 +580,7 @@ func TestPreRun_PorcelainKeepsExplicitSettings(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			setPreRunState(t, mockCmd.NewMockDockerClient(t), selfDetection{})
+			proc := newPreRunProcess(t, mockCmd.NewMockDockerClient(t), selfDetection{})
 
 			cmd := newTestRootCommand(t, tt.args...)
 
@@ -587,11 +588,11 @@ func TestPreRun_PorcelainKeepsExplicitSettings(t *testing.T) {
 				t.Setenv(key, value)
 			}
 
-			require.NoError(t, newRunProcess().preRun(cmd, nil))
+			require.NoError(t, proc.preRun(cmd, nil))
 
-			assert.Equal(t, tt.wantTemplate, appCfg.Notify.Template)
-			assert.Equal(t, tt.wantReport, appCfg.Notify.Report)
-			assert.Equal(t, tt.wantLogStdout, appCfg.Notify.LogStdout)
+			assert.Equal(t, tt.wantTemplate, proc.cfg.Notify.Template)
+			assert.Equal(t, tt.wantReport, proc.cfg.Notify.Report)
+			assert.Equal(t, tt.wantLogStdout, proc.cfg.Notify.LogStdout)
 		})
 	}
 }
@@ -726,11 +727,57 @@ func TestPreRun_Exit(t *testing.T) {
 			unwantedOutput: []string{"newClient", "SetRestartPolicy", logging.RestartsKept},
 		},
 		{
-			// RunOrchestrator always ends the process, so the restart policy
-			// fallback after it in preRun does not run.
-			helperCase:   "orchestrator-without-settings",
-			wantExitCode: 1,
-			wantOutput:   []string{"Failed to read orchestrator environment variables"},
+			// A stop signal during the wait for the Docker daemon ends startup
+			// as a stop ends a run, with code 0 and no failure reported. The
+			// runtime stopped Watchtower on purpose, so its restarts are kept.
+			helperCase:     "stopped-while-waiting-for-docker",
+			wantExitCode:   0,
+			wantOutput:     []string{"newClient host="},
+			unwantedOutput: []string{"SetRestartPolicy", "Failed to initialize Docker client", logging.RestartsKept},
+		},
+		{
+			// A failure that does not come from the stop is reported, even when
+			// a stop signal arrives at the same time.
+			helperCase:     "unrelated-failure-during-stop",
+			wantExitCode:   1,
+			wantOutput:     []string{"Failed to initialize Docker client"},
+			unwantedOutput: []string{"SetRestartPolicy"},
+		},
+		{
+			// An inspect failure the stop did not cause is still reported,
+			// although restarts are kept while the process stops.
+			helperCase:     "independent-inspect-failure-during-stop",
+			wantExitCode:   1,
+			wantOutput:     []string{logging.ScopeLabelUnreadable},
+			unwantedOutput: []string{"SetRestartPolicy"},
+		},
+		{
+			// A stop during the inspect of Watchtower's own container ends
+			// startup before the failed inspect is reported, so no scope
+			// label failure is logged.
+			helperCase:   "stopped-while-inspecting-own-container",
+			wantExitCode: 0,
+			unwantedOutput: []string{
+				"SetRestartPolicy",
+				logging.ScopeLabelUnreadable,
+				logging.SelfUninspected,
+				logging.RestartsKept,
+			},
+		},
+		{
+			// The orchestrator reports its own failures. Its container is
+			// removed when it exits, so its restart policy is left alone.
+			helperCase:     "orchestrator-without-settings",
+			wantExitCode:   1,
+			wantOnce:       []string{"Failed to read orchestrator environment variables"},
+			unwantedOutput: []string{"SetRestartPolicy", "Failed to execute root command", logging.RestartsKept},
+		},
+		{
+			// A completed handoff ends the orchestrator before the rest of
+			// startup runs.
+			helperCase:     "orchestrator-handoff-completes",
+			wantExitCode:   0,
+			unwantedOutput: []string{"SetRestartPolicy", "Orchestration failed"},
 		},
 		{
 			helperCase:   "invalid-restart-of-old-instance",
@@ -871,6 +918,11 @@ func preRunExitHelper(t *testing.T, helperCase string) {
 		execute bool
 	)
 
+	// processCtx is the process context. stopProcess cancels it, as a stop
+	// signal does.
+	processCtx, stopProcess := context.WithCancel(t.Context())
+	defer stopProcess()
+
 	// Watchtower runs as PID 1, the main process of its own container, unless
 	// a case says otherwise.
 	detection := selfDetection{mountinfo: mountinfoWithSelf(), marker: true}
@@ -913,9 +965,59 @@ func preRunExitHelper(t *testing.T, helperCase string) {
 	case "subcommand-error":
 		args = []string{"notify-upgrade", "--not-a-watchtower-flag"}
 		execute = true
+	case "stopped-while-waiting-for-docker":
+		stopProcess()
+	case "unrelated-failure-during-stop":
+		stopProcess()
+
+		clientErr = errRunTestDocker
+	case "independent-inspect-failure-during-stop":
+		detection = selfDetection{mountinfo: mountinfoWithSelf()}
+
+		mockClient.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, selfID).
+			RunAndReturn(func(context.Context, container.ContainerID) (*container.Container, error) {
+				stopProcess()
+
+				return nil, errRunTestDocker
+			})
+	case "stopped-while-inspecting-own-container":
+		detection = selfDetection{mountinfo: mountinfoWithSelf()}
+
+		mockClient.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, selfID).
+			RunAndReturn(func(ctx context.Context, _ container.ContainerID) (*container.Container, error) {
+				stopProcess()
+
+				return nil, ctx.Err()
+			})
 	case "orchestrator-without-settings":
 		args = []string{"--self-update-orchestrator"}
 		detection = selfDetection{}
+	case "orchestrator-handoff-completes":
+		args = []string{"--self-update-orchestrator"}
+		env = map[string]string{
+			"WT_ORCHESTRATOR_OLD_ID":        string(selfID),
+			"WT_ORCHESTRATOR_NEW_IMAGE":     "nickfedor/watchtower:latest",
+			"WT_ORCHESTRATOR_ORIGINAL_NAME": "watchtower",
+		}
+
+		old := selfContainer("/watchtower", "")
+		replacementID := container.ContainerID(strings.Repeat("0e", 32))
+		replacement := container.NewContainer(nil,
+			&dockerContainer.InspectResponse{
+				ID:     string(replacementID),
+				Name:   "/watchtower",
+				State:  &dockerContainer.State{Running: true},
+				Config: &dockerContainer.Config{Labels: map[string]string{watchtowerLabelKey: "true"}},
+			},
+			nil,
+		)
+
+		mockClient.EXPECT().GetContainer(mock.Anything, selfID).Return(old, nil).Once()
+		mockClient.EXPECT().StopContainer(mock.Anything, old, mock.Anything).Return(nil).Once()
+		mockClient.EXPECT().RenameContainer(mock.Anything, old, mock.Anything).Return(nil).Once()
+		mockClient.EXPECT().StartContainer(mock.Anything, old).Return(replacementID, nil).Once()
+		mockClient.EXPECT().GetContainer(mock.Anything, replacementID).Return(replacement, nil).Once()
+		mockClient.EXPECT().RemoveContainer(mock.Anything, old).Return(nil).Once()
 	case "invalid-restart-of-old-instance", "invalid-restart-of-old-instance-in-run-once",
 		"invalid-restart-of-old-instance-restarts-kept":
 		old := selfContainer("/watchtower-old-cccccccccccc", "")
@@ -970,14 +1072,15 @@ func preRunExitHelper(t *testing.T, helperCase string) {
 		panic("unknown preRun exit helper case " + helperCase)
 	}
 
-	setPreRunState(t, mockClient, detection)
+	proc := newPreRunProcess(t, mockClient, detection)
 
-	processID = func() int { return pid }
+	proc.pid = func() int { return pid }
 
 	// The client factory prints the Docker host it connects to and whether its
 	// wait for the daemon has a deadline. It fails with clientErr when a case
-	// sets it.
-	newClient = func(ctx context.Context, _ *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error) {
+	// sets it, and with the context's error when the context has ended, as the
+	// wait for the daemon does.
+	proc.newClient = func(ctx context.Context, _ *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error) {
 		_, bounded := ctx.Deadline()
 		fmt.Fprintf(os.Stderr, "newClient host=%s bounded=%t\n", opts.Docker.Host, bounded)
 
@@ -985,17 +1088,29 @@ func preRunExitHelper(t *testing.T, helperCase string) {
 			return nil, clientErr
 		}
 
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
 		return mockClient, nil
 	}
 
-	for _, key := range []string{"WT_ORCHESTRATOR_OLD_ID", "WT_ORCHESTRATOR_NEW_IMAGE", "WT_ORCHESTRATOR_ORIGINAL_NAME"} {
+	for _, key := range []string{
+		ephemeral.OrchestratorOldIDEnv,
+		ephemeral.OrchestratorNewImageEnv,
+		ephemeral.OrchestratorOriginalNameEnv,
+		ephemeral.OrchestratorContainerChainEnv,
+		ephemeral.OrchestratorCleanupEnv,
+		ephemeral.OrchestratorNetworkContainerEnv,
+	} {
 		t.Setenv(key, "")
 	}
 
-	proc := &process{log: logging.New(os.Stderr, logging.InfoLevel)}
+	proc.log = logging.New(os.Stderr, logging.InfoLevel)
 
 	if execute {
-		proc.exit(newExecuteCommand(t, proc, args...).ExecuteC())
+		executed, err := newExecuteCommand(t, proc, args...).ExecuteContextC(processCtx)
+		proc.exit(processCtx, executed, err)
 
 		return
 	}
@@ -1007,5 +1122,7 @@ func preRunExitHelper(t *testing.T, helperCase string) {
 		t.Setenv(key, value)
 	}
 
-	proc.exit(cmd, proc.preRun(cmd, nil))
+	cmd.SetContext(processCtx)
+
+	proc.exit(processCtx, cmd, proc.preRun(cmd, nil))
 }

@@ -14,6 +14,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
+	"github.com/nicholas-fedor/watchtower/internal/container/ephemeral"
 	containerImage "github.com/nicholas-fedor/watchtower/internal/container/image"
 	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
@@ -35,8 +36,7 @@ type OrchestratorCreator interface {
 
 // HandoffClient replaces the old Watchtower container with its successor.
 type HandoffClient interface {
-	Renamer
-	ReplacementRemover
+	RollbackClient
 
 	// StopContainer stops the container. The stop waits up to timeout.
 	StopContainer(ctx context.Context, target *container.Container, timeout time.Duration) error
@@ -49,6 +49,25 @@ type HandoffClient interface {
 	RemoveContainer(ctx context.Context, target *container.Container) error
 	// RemoveImageByID removes the image. The image name is used in logs.
 	RemoveImageByID(ctx context.Context, imageID container.ImageID, imageName string) error
+}
+
+// orchestratorEnv holds what the old Watchtower passes to its orchestrator
+// through the environment.
+type orchestratorEnv struct {
+	// oldID is the old container's full ID.
+	oldID string
+	// newImage is the image reference the replacement is created from.
+	newImage string
+	// originalName is the name the replacement takes over.
+	originalName string
+	// containerChain is the container chain label for lineage tracking.
+	containerChain string
+	// networkContainer is the name or ID of the container whose network
+	// namespace the old container joins, empty when it has a network of its
+	// own.
+	networkContainer string
+	// cleanup reports whether the old image is removed after the handoff.
+	cleanup bool
 }
 
 // orchestratorTimeout defines the maximum duration for the orchestrator to complete.
@@ -86,9 +105,17 @@ var (
 	errNewContainerNotRunning = errors.New("new container is not running after start")
 )
 
-// fullContainerIDPattern matches a full container ID, the form the old
-// instance writes to WT_ORCHESTRATOR_OLD_ID.
-var fullContainerIDPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+// Patterns for the container references the orchestrator reads.
+var (
+	// fullContainerIDPattern matches a full container ID, the form the old
+	// instance writes for its own ID and the form Docker stores for a network
+	// container.
+	fullContainerIDPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	// containerNamePattern matches a container name without its leading
+	// slash. It follows Podman's rule, which also accepts the single-character
+	// names Docker rejects. A full container ID matches too.
+	containerNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+)
 
 // StartOrchestrator performs a self-update using an ephemeral orchestrator container.
 //
@@ -211,11 +238,17 @@ func StartOrchestrator(log *zerolog.Logger, ctx context.Context,
 // Stop before create releases published host ports. Rename keeps the stopped
 // predecessor for recovery if create or start fails (restore name and start).
 //
+// RunOrchestrator logs each failure before returning it, at error level, or at
+// debug level when a stop signal that canceled ctx caused it.
+//
 // Parameters:
 //   - log: Process logger. Required and must be non-nil. A nil logger panics on the first log call.
 //   - ctx: Context for cancellation and timeouts.
 //   - client: Container client for Docker operations.
-func RunOrchestrator(log *zerolog.Logger, ctx context.Context, client HandoffClient) {
+//
+// Returns:
+//   - error: Non-nil when the environment variables are invalid or the handoff fails.
+func RunOrchestrator(log *zerolog.Logger, ctx context.Context, client HandoffClient) error {
 	clogVal := log.With().
 		Str("mode", "orchestrator").
 		Logger()
@@ -224,19 +257,22 @@ func RunOrchestrator(log *zerolog.Logger, ctx context.Context, client HandoffCli
 	clog.Debug().Msg("Starting Watchtower self-update orchestrator")
 
 	// Read environment variables.
-	oldID, newImage, originalName, containerChain, cleanup, err := readOrchestratorEnv()
+	env, err := readOrchestratorEnv()
 	if err != nil {
-		clog.Fatal().
+		clog.Error().
 			Err(err).
 			Msg("Failed to read orchestrator environment variables")
+
+		return err
 	}
 
 	clog.Debug().
-		Str("old_id", oldID).
-		Str("new_image", newImage).
-		Str("original_name", originalName).
-		Str("container_chain", containerChain).
-		Bool("cleanup", cleanup).
+		Str("old_id", env.oldID).
+		Str("new_image", env.newImage).
+		Str("original_name", env.originalName).
+		Str("container_chain", env.containerChain).
+		Str("network_container", env.networkContainer).
+		Bool("cleanup", env.cleanup).
 		Msg("Read orchestrator environment variables")
 
 	// Create a timeout context for the entire orchestration.
@@ -244,100 +280,99 @@ func RunOrchestrator(log *zerolog.Logger, ctx context.Context, client HandoffCli
 		ctx,
 		orchestratorTimeout,
 	)
+	defer orchCancel()
 
 	// Execute the orchestration sequence.
-	err = orchestrateSelfUpdate(clog,
-		orchCtx,
-		client,
-		oldID,
-		newImage,
-		originalName,
-		containerChain,
-		cleanup,
-	)
-	// Determine exit code and log result.
-	exitCode := 0
+	err = orchestrateSelfUpdate(clog, orchCtx, client, env)
 	if err != nil {
-		exitCode = 1
+		// The steps log their failures at debug. This line reports the failure,
+		// unless a stop signal ended the handoff on purpose. The handoff's own
+		// deadline ends it with a different error, which is still reported.
+		level, msg := zerolog.ErrorLevel, "Orchestration failed"
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			level, msg = zerolog.DebugLevel, "Orchestration stopped by a signal"
+		}
 
-		// The steps log their failures at debug. This line reports the failure.
-		clog.Error().
+		clog.WithLevel(level).
 			Err(err).
-			Str("old_id", oldID).
-			Str("new_image", newImage).
-			Str("original_name", originalName).
-			Msg("Orchestration failed")
-	} else {
-		clog.Debug().Msg("Self-update orchestration completed successfully")
+			Str("old_id", env.oldID).
+			Str("new_image", env.newImage).
+			Str("original_name", env.originalName).
+			Msg(msg)
+
+		return err
 	}
 
-	// Explicitly cancel before exit since deferred calls do not run on os.Exit.
-	orchCancel()
-	os.Exit(exitCode)
+	clog.Debug().Msg("Self-update orchestration completed successfully")
+
+	return nil
 }
 
 // readOrchestratorEnv reads and validates the environment variables required
 // by the orchestrator.
 //
+// The container chain and the network container are optional. An empty
+// cleanup value means false.
+//
 // Returns:
-//   - string: Old container ID.
-//   - string: New image reference.
-//   - string: Original container name.
-//   - string: Container chain for lineage tracking.
-//   - bool: Whether old-image cleanup is enabled. An empty value means false.
-//   - error: Non-nil if a required variable is missing, the old ID is not a full
-//     container ID, or the cleanup value is not a boolean.
-func readOrchestratorEnv() (string, string, string, string, bool, error) {
-	oldID := os.Getenv("WT_ORCHESTRATOR_OLD_ID")
+//   - orchestratorEnv: The values the old instance passed.
+//   - error: Non-nil if a required variable is missing, the old ID is not a
+//     full container ID, the network container is not a container name or ID,
+//     or the cleanup value is not a boolean.
+func readOrchestratorEnv() (orchestratorEnv, error) {
+	oldID := os.Getenv(ephemeral.OrchestratorOldIDEnv)
 	if oldID == "" {
-		return "", "", "", "", false, fmt.Errorf(
-			"%w: WT_ORCHESTRATOR_OLD_ID",
-			errOrchestratorMissingEnv,
-		)
+		return orchestratorEnv{}, fmt.Errorf("%w: %s", errOrchestratorMissingEnv, ephemeral.OrchestratorOldIDEnv)
 	}
 
 	if !fullContainerIDPattern.MatchString(oldID) {
-		return "", "", "", "", false, fmt.Errorf(
-			"%w: WT_ORCHESTRATOR_OLD_ID %q is not a full container ID",
+		return orchestratorEnv{}, fmt.Errorf(
+			"%w: %s %q is not a full container ID",
 			errOrchestratorInvalidEnv,
+			ephemeral.OrchestratorOldIDEnv,
 			oldID,
 		)
 	}
 
-	newImage := os.Getenv("WT_ORCHESTRATOR_NEW_IMAGE")
+	newImage := os.Getenv(ephemeral.OrchestratorNewImageEnv)
 	if newImage == "" {
-		return "", "", "", "", false, fmt.Errorf(
-			"%w: WT_ORCHESTRATOR_NEW_IMAGE",
-			errOrchestratorMissingEnv,
-		)
+		return orchestratorEnv{}, fmt.Errorf("%w: %s", errOrchestratorMissingEnv, ephemeral.OrchestratorNewImageEnv)
 	}
 
-	originalName := os.Getenv("WT_ORCHESTRATOR_ORIGINAL_NAME")
+	originalName := os.Getenv(ephemeral.OrchestratorOriginalNameEnv)
 	if originalName == "" {
-		return "", "", "", "", false, fmt.Errorf(
-			"%w: WT_ORCHESTRATOR_ORIGINAL_NAME",
-			errOrchestratorMissingEnv,
-		)
+		return orchestratorEnv{}, fmt.Errorf("%w: %s", errOrchestratorMissingEnv, ephemeral.OrchestratorOriginalNameEnv)
 	}
 
-	containerChain := os.Getenv("WT_ORCHESTRATOR_CONTAINER_CHAIN")
+	networkContainer := os.Getenv(ephemeral.OrchestratorNetworkContainerEnv)
+	if networkContainer != "" && !containerNamePattern.MatchString(networkContainer) {
+		return orchestratorEnv{}, fmt.Errorf(
+			"%w: %s %q is not a container name or ID",
+			errOrchestratorInvalidEnv,
+			ephemeral.OrchestratorNetworkContainerEnv,
+			networkContainer,
+		)
+	}
 
 	cleanup := false
 
-	if rawCleanup := os.Getenv("WT_ORCHESTRATOR_CLEANUP"); rawCleanup != "" {
+	if rawCleanup := os.Getenv(ephemeral.OrchestratorCleanupEnv); rawCleanup != "" {
 		parsed, err := strconv.ParseBool(rawCleanup)
 		if err != nil {
-			return "", "", "", "", false, fmt.Errorf(
-				"%w: WT_ORCHESTRATOR_CLEANUP: %w",
-				errOrchestratorInvalidEnv,
-				err,
-			)
+			return orchestratorEnv{}, fmt.Errorf("%w: %s: %w", errOrchestratorInvalidEnv, ephemeral.OrchestratorCleanupEnv, err)
 		}
 
 		cleanup = parsed
 	}
 
-	return oldID, newImage, originalName, containerChain, cleanup, nil
+	return orchestratorEnv{
+		oldID:            oldID,
+		newImage:         newImage,
+		originalName:     originalName,
+		containerChain:   os.Getenv(ephemeral.OrchestratorContainerChainEnv),
+		networkContainer: networkContainer,
+		cleanup:          cleanup,
+	}, nil
 }
 
 // orchestrateSelfUpdate performs the container replacement sequence for a
@@ -345,7 +380,8 @@ func readOrchestratorEnv() (string, string, string, string, bool, error) {
 //
 // Sequence:
 //  1. Inspect the old container and propagate the chain label.
-//  2. Pin Config.Image to newImage for create.
+//  2. Pin Config.Image to newImage for create and point the replacement at
+//     the network container by name when its ID names a removed container.
 //  3. Stop the old container (frees host ports).
 //  4. Rename the stopped old container off the original name.
 //  5. Create and start the new container under the original name.
@@ -361,26 +397,18 @@ func readOrchestratorEnv() (string, string, string, string, bool, error) {
 // Parameters:
 //   - ctx: Context for cancellation and timeouts.
 //   - client: Container client for Docker operations.
-//   - oldID: ID of the old Watchtower container to replace.
-//   - newImage: Image reference for the new container.
-//   - originalName: Original container name to preserve on the new container.
-//   - containerChain: Container chain label for lineage tracking.
-//   - cleanup: Remove the old image after the predecessor container is gone.
+//   - env: The values the old instance passed.
 //
 // Returns:
 //   - error: Non-nil if any step in the orchestration fails.
 func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 	client HandoffClient,
-	oldID string,
-	newImage string,
-	originalName string,
-	containerChain string,
-	cleanup bool,
+	env orchestratorEnv,
 ) error {
 	clogVal := log.With().
-		Str("old_id", oldID).
-		Str("new_image", newImage).
-		Str("original_name", originalName).
+		Str("old_id", env.oldID).
+		Str("new_image", env.newImage).
+		Str("original_name", env.originalName).
 		Logger()
 	clog := &clogVal
 
@@ -388,8 +416,8 @@ func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 		ctx,
 		client,
 		clog,
-		oldID,
-		containerChain,
+		env.oldID,
+		env.containerChain,
 	)
 	if err != nil {
 		return err
@@ -399,7 +427,15 @@ func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 	oldImageID := oldContainer.ImageID()
 	oldImageName := oldContainer.ImageName()
 
-	pinContainerCreateImage(oldContainer, newImage, clog)
+	pinContainerCreateImage(oldContainer, env.newImage, clog)
+
+	// Inspecting the old container replaces the network container's ID with
+	// its name when that container still exists, and the replacement joins
+	// it. A full ID left in place names a removed container, so the
+	// replacement joins the container the old instance named.
+	if env.networkContainer != "" && fullContainerIDPattern.MatchString(oldContainer.NetworkContainer()) {
+		oldContainer.SetNetworkContainer(env.networkContainer)
+	}
 
 	// Free host ports before create. Keep the container so rename can preserve
 	// it for recovery if the replacement fails.
@@ -430,9 +466,9 @@ func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 	)
 	if err != nil {
 		// Recover any existing predecessor, including one already renamed to
-		// watchtower-old-* from an earlier attempt (renamed may be false).
+		// watchtower-old-* from an earlier attempt.
 		if !oldGone {
-			restoreAndStartOldContainer(ctx, client, clog, oldContainer, originalName)
+			restoreAndStartOldContainer(ctx, client, clog, oldContainer, env.originalName)
 		}
 
 		return err
@@ -446,7 +482,7 @@ func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 			updateParams.Params{Timeout: orchestratorStopTimeout})
 
 		if !oldGone {
-			restoreAndStartOldContainer(ctx, client, clog, oldContainer, originalName)
+			restoreAndStartOldContainer(ctx, client, clog, oldContainer, env.originalName)
 		}
 
 		return err
@@ -461,7 +497,7 @@ func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 		}
 	}
 
-	if cleanup {
+	if env.cleanup {
 		removeOldImage(ctx, client, clog, oldImageID, oldImageName)
 	}
 
@@ -643,6 +679,14 @@ func inspectOldContainer(
 // before the replacement is created. The container is left in place for rename
 // and optional recovery.
 //
+// A stop that has begun runs to its end with a context of its own, bounded by
+// the longer of 30 seconds and the container's stop timeout plus 30 seconds.
+// A stop signal that cancels ctx during it therefore leaves the container
+// stopped, and the rename that follows fails on ctx and starts the container
+// again. When ctx has ended before the stop begins, the container is left
+// running. A failed stop is checked against the container's state with a
+// context of its own, bounded like a recovery step.
+//
 // Parameters:
 //   - ctx: Context for cancellation and timeouts.
 //   - client: Container client for Docker operations.
@@ -658,10 +702,22 @@ func stopOldContainer(
 	clog *zerolog.Logger,
 	oldContainer *container.Container,
 ) (bool, error) {
+	if ctx.Err() != nil {
+		return false, fmt.Errorf("stop old container: %w", context.Cause(ctx))
+	}
+
 	clog.Debug().Msg("Stopping old Watchtower container")
 
+	// A stop cut short would leave the container stopping with no step left
+	// to start it again, so it is not canceled with ctx.
+	stopCtx, cancelStop := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		updateParams.Params{Timeout: orchestratorStopTimeout}.DetachedStopTimeout(oldContainer),
+	)
+	defer cancelStop()
+
 	err := client.StopContainer(
-		ctx,
+		stopCtx,
 		oldContainer,
 		orchestratorStopTimeout,
 	)
@@ -672,9 +728,13 @@ func stopOldContainer(
 			return true, nil
 		}
 
-		// Re-inspect after a non-NotFound stop error. The cached view may be stale.
+		// Re-inspect after a non-NotFound stop error. The cached view may be
+		// stale.
+		inspectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orchestratorRecoveryTimeout)
+		defer cancel()
+
 		freshContainer, inspectErr := client.GetContainer(
-			ctx,
+			inspectCtx,
 			oldContainer.ID(),
 		)
 		if inspectErr != nil {

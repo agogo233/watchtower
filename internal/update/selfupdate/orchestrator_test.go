@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -20,7 +18,6 @@ import (
 	dockerContainer "github.com/moby/moby/api/types/container"
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
-	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/logcapture"
 	mockUpdate "github.com/nicholas-fedor/watchtower/internal/update/mocks"
 	mockSelfupdate "github.com/nicholas-fedor/watchtower/internal/update/selfupdate/mocks"
@@ -35,7 +32,6 @@ const (
 	orchestratorOriginalName = "watchtower"
 	orchestratorNewImage     = "watchtower:v2"
 	orchestratorOldImage     = "watchtower:v1"
-	orchestratorHelperEnv    = "WATCHTOWER_ACTIONS_ORCHESTRATOR_HELPER"
 )
 
 // Errors returned by the Docker client in the orchestrator tests.
@@ -87,15 +83,16 @@ func orchestratorCalls(client *mockSelfupdate.MockHandoffClient) []string {
 }
 
 // TestReadOrchestratorEnv verifies how the orchestrator reads its settings
-// from the environment, and that it rejects an old container ID or cleanup
-// value that Watchtower would never write.
+// from the environment, and that it rejects an old container ID, network
+// container or cleanup value that Watchtower would never write.
 func TestReadOrchestratorEnv(t *testing.T) {
 	complete := map[string]string{
-		"WT_ORCHESTRATOR_OLD_ID":          orchestratorOldID,
-		"WT_ORCHESTRATOR_NEW_IMAGE":       orchestratorNewImage,
-		"WT_ORCHESTRATOR_ORIGINAL_NAME":   orchestratorOriginalName,
-		"WT_ORCHESTRATOR_CONTAINER_CHAIN": "chain-a,chain-b",
-		"WT_ORCHESTRATOR_CLEANUP":         "true",
+		"WT_ORCHESTRATOR_OLD_ID":            orchestratorOldID,
+		"WT_ORCHESTRATOR_NEW_IMAGE":         orchestratorNewImage,
+		"WT_ORCHESTRATOR_ORIGINAL_NAME":     orchestratorOriginalName,
+		"WT_ORCHESTRATOR_CONTAINER_CHAIN":   "chain-a,chain-b",
+		"WT_ORCHESTRATOR_CLEANUP":           "true",
+		"WT_ORCHESTRATOR_NETWORK_CONTAINER": "vpn",
 	}
 
 	tests := []struct {
@@ -107,13 +104,44 @@ func TestReadOrchestratorEnv(t *testing.T) {
 		wantVar     string
 		wantOldID   string
 		wantChain   string
+		wantNetwork string
 		wantCleanup bool
 	}{
 		{
 			name:        "all variables set",
 			wantOldID:   orchestratorOldID,
 			wantChain:   "chain-a,chain-b",
+			wantNetwork: "vpn",
 			wantCleanup: true,
+		},
+		{
+			name:        "network container is optional",
+			override:    map[string]string{"WT_ORCHESTRATOR_NETWORK_CONTAINER": ""},
+			wantOldID:   orchestratorOldID,
+			wantChain:   "chain-a,chain-b",
+			wantCleanup: true,
+		},
+		{
+			name:        "single-character Podman name",
+			override:    map[string]string{"WT_ORCHESTRATOR_NETWORK_CONTAINER": "v"},
+			wantOldID:   orchestratorOldID,
+			wantChain:   "chain-a,chain-b",
+			wantNetwork: "v",
+			wantCleanup: true,
+		},
+		{
+			name:        "network container ID",
+			override:    map[string]string{"WT_ORCHESTRATOR_NETWORK_CONTAINER": orchestratorOldID},
+			wantOldID:   orchestratorOldID,
+			wantChain:   "chain-a,chain-b",
+			wantNetwork: orchestratorOldID,
+			wantCleanup: true,
+		},
+		{
+			name:     "network container is not a container name",
+			override: map[string]string{"WT_ORCHESTRATOR_NETWORK_CONTAINER": "vpn;rm -rf /"},
+			wantErr:  errOrchestratorInvalidEnv,
+			wantVar:  "WT_ORCHESTRATOR_NETWORK_CONTAINER",
 		},
 		{
 			name:     "old ID missing",
@@ -137,13 +165,15 @@ func TestReadOrchestratorEnv(t *testing.T) {
 			name:        "container chain is optional",
 			override:    map[string]string{"WT_ORCHESTRATOR_CONTAINER_CHAIN": ""},
 			wantOldID:   orchestratorOldID,
+			wantNetwork: "vpn",
 			wantCleanup: true,
 		},
 		{
-			name:      "empty cleanup value reads as false",
-			override:  map[string]string{"WT_ORCHESTRATOR_CLEANUP": ""},
-			wantOldID: orchestratorOldID,
-			wantChain: "chain-a,chain-b",
+			name:        "empty cleanup value reads as false",
+			override:    map[string]string{"WT_ORCHESTRATOR_CLEANUP": ""},
+			wantOldID:   orchestratorOldID,
+			wantChain:   "chain-a,chain-b",
+			wantNetwork: "vpn",
 		},
 		{
 			name:     "malformed cleanup value",
@@ -181,7 +211,7 @@ func TestReadOrchestratorEnv(t *testing.T) {
 				t.Setenv(key, value)
 			}
 
-			oldID, newImage, originalName, chain, cleanup, err := readOrchestratorEnv()
+			env, err := readOrchestratorEnv()
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.Contains(t, err.Error(), tt.wantVar)
@@ -190,11 +220,14 @@ func TestReadOrchestratorEnv(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantOldID, oldID)
-			assert.Equal(t, orchestratorNewImage, newImage)
-			assert.Equal(t, orchestratorOriginalName, originalName)
-			assert.Equal(t, tt.wantChain, chain)
-			assert.Equal(t, tt.wantCleanup, cleanup)
+			assert.Equal(t, orchestratorEnv{
+				oldID:            tt.wantOldID,
+				newImage:         orchestratorNewImage,
+				originalName:     orchestratorOriginalName,
+				containerChain:   tt.wantChain,
+				networkContainer: tt.wantNetwork,
+				cleanup:          tt.wantCleanup,
+			}, env)
 		})
 	}
 }
@@ -236,15 +269,8 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			wantCalls: []string{"GetContainer 01d"},
 		},
 		{
-			name: "success removes the renamed old container",
-			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
-				expectOldInspect(client, old)
-				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
-				expectNewRunning(client, true)
-				client.EXPECT().RemoveContainer(mock.Anything, old).Return(nil)
-			},
+			name:  "success removes the renamed old container",
+			setup: expectHandoffSuccess,
 			wantCalls: []string{
 				"GetContainer 01d",
 				"StopContainer 01d",
@@ -556,8 +582,12 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 
 			log, logBuf := logcapture.NewJSON(zerolog.DebugLevel)
 
-			err := orchestrateSelfUpdate(log, t.Context(), client,
-				orchestratorOldID, orchestratorNewImage, originalName, "", tt.cleanup)
+			env := handoffEnv(orchestratorOldID)
+			env.originalName = originalName
+			env.cleanup = tt.cleanup
+
+			err := orchestrateSelfUpdate(log, t.Context(), client, env)
+
 			switch {
 			case tt.wantErr == nil:
 				require.NoError(t, err)
@@ -575,10 +605,108 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 	}
 }
 
+// TestOrchestrateSelfUpdate_StopSignal verifies that a stop signal during the
+// handoff never leaves Watchtower without a running instance. A signal before
+// the stop begins leaves the old container running. A signal while Docker
+// stops the old container lets the stop finish on a context of its own. The
+// rename then fails on the canceled context, and the old container is started
+// again on a live context.
+func TestOrchestrateSelfUpdate_StopSignal(t *testing.T) {
+	t.Parallel()
+
+	// requireLive fails the test when a call that must outlast the stop
+	// signal receives an ended context.
+	requireLive := func(t *testing.T, ctx context.Context) {
+		t.Helper()
+		require.NoError(t, ctx.Err(), "the call received an ended context")
+	}
+
+	tests := []struct {
+		name      string
+		setup     func(t *testing.T, client *mockSelfupdate.MockHandoffClient, old *container.Container, cancel context.CancelFunc)
+		wantCalls []string
+	}{
+		{
+			name: "before the stop begins",
+			setup: func(_ *testing.T, client *mockSelfupdate.MockHandoffClient, old *container.Container, cancel context.CancelFunc) {
+				client.EXPECT().GetContainer(mock.Anything, container.ContainerID(orchestratorOldID)).
+					RunAndReturn(func(context.Context, container.ContainerID) (*container.Container, error) {
+						cancel()
+
+						return old, nil
+					}).Once()
+			},
+			wantCalls: []string{"GetContainer 01d"},
+		},
+		{
+			name: "while the old container stops",
+			setup: func(t *testing.T, client *mockSelfupdate.MockHandoffClient, old *container.Container, cancel context.CancelFunc) {
+				t.Helper()
+
+				expectOldInspect(client, old)
+				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).
+					RunAndReturn(func(ctx context.Context, _ *container.Container, _ time.Duration) error {
+						cancel()
+						requireLive(t, ctx)
+
+						return nil
+					}).Once()
+				// The Docker client fails every call made on an ended context.
+				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).
+					RunAndReturn(func(ctx context.Context, _ *container.Container, _ string) error {
+						return ctx.Err()
+					}).Once()
+				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorOldID)).
+					RunAndReturn(func(ctx context.Context, _ container.ContainerID) error {
+						requireLive(t, ctx)
+
+						return nil
+					}).Once()
+			},
+			wantCalls: []string{
+				"GetContainer 01d",
+				"StopContainer 01d",
+				"RenameContainer 01d to watchtower-old-01d000000000",
+				"StartContainerByID 01d",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			old := orchestratorContainer(orchestratorOldID, orchestratorOldName, true)
+			client := mockSelfupdate.NewMockHandoffClient(t)
+			tt.setup(t, client, old, cancel)
+
+			err := orchestrateSelfUpdate(newTestLogger(t), ctx, client, handoffEnv(orchestratorOldID))
+			require.ErrorIs(t, err, context.Canceled)
+
+			assert.Equal(t, tt.wantCalls, orchestratorCalls(client))
+		})
+	}
+}
+
 // expectOldInspect expects the orchestrator's first inspection of the old
 // container.
 func expectOldInspect(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 	client.EXPECT().GetContainer(mock.Anything, container.ContainerID(orchestratorOldID)).Return(old, nil).Once()
+}
+
+// expectHandoffSuccess expects every Docker call of a handoff that completes
+// without cleanup: inspect, stop, rename, start, verify and remove the old
+// container.
+func expectHandoffSuccess(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
+	expectOldInspect(client, old)
+	client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
+	client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
+	client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
+	expectNewRunning(client, true)
+	client.EXPECT().RemoveContainer(mock.Anything, old).Return(nil)
 }
 
 // expectNewRunning expects one inspection of the new container, reporting it
@@ -677,94 +805,86 @@ func TestOrchestrateSelfUpdate_RecoveryAfterDeadline(t *testing.T) {
 				client := mockSelfupdate.NewMockHandoffClient(t)
 				tt.setup(client, old)
 
-				err := orchestrateSelfUpdate(newTestLogger(t), ctx, client,
-					orchestratorOldID, orchestratorNewImage, orchestratorOriginalName, "", false)
+				err := orchestrateSelfUpdate(newTestLogger(t), ctx, client, handoffEnv(orchestratorOldID))
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 			})
 		})
 	}
 }
 
-// TestRunOrchestrator_Exit verifies how the orchestrator process ends: a
-// missing setting ends it with a fatal log, a failed handoff exits with 1, and
-// a completed handoff exits with 0.
-func TestRunOrchestrator_Exit(t *testing.T) {
-	if helperCase := os.Getenv(orchestratorHelperEnv); helperCase != "" {
-		runOrchestratorHelper(t, helperCase)
-
-		// RunOrchestrator must exit. Reaching here means it did not.
-		os.Exit(2)
-	}
-
+// TestRunOrchestrator verifies what the orchestrator returns and logs at error
+// level for an invalid environment variable, a failed handoff and a completed
+// one.
+//
+// The cases set environment variables, so they do not run in parallel.
+func TestRunOrchestrator(t *testing.T) {
 	tests := []struct {
-		helperCase   string
-		wantExitCode int
-		wantOutput   string
+		name  string
+		oldID string
+		// expect sets up the client. cancel ends the orchestrator's context,
+		// as a stop signal does.
+		expect        func(client *mockSelfupdate.MockHandoffClient, cancel context.CancelFunc)
+		wantErr       error
+		wantErrorLogs []string
 	}{
-		{helperCase: "missing-env", wantExitCode: 1, wantOutput: "Failed to read orchestrator environment variables"},
-		{helperCase: "handoff-fails", wantExitCode: 1, wantOutput: "Orchestration failed"},
-		{helperCase: "handoff-succeeds", wantExitCode: 0, wantOutput: "Started new container"},
+		{
+			name:          "missing old container ID",
+			oldID:         "",
+			expect:        func(*mockSelfupdate.MockHandoffClient, context.CancelFunc) {},
+			wantErr:       errOrchestratorMissingEnv,
+			wantErrorLogs: []string{"Failed to read orchestrator environment variables"},
+		},
+		{
+			name:  "handoff fails",
+			oldID: orchestratorOldID,
+			expect: func(client *mockSelfupdate.MockHandoffClient, _ context.CancelFunc) {
+				client.EXPECT().GetContainer(mock.Anything, mock.Anything).Return(nil, errOrchestratorTestDocker)
+			},
+			wantErr:       errOrchestratorTestDocker,
+			wantErrorLogs: []string{"Orchestration failed"},
+		},
+		{
+			// A stop signal ends the handoff on purpose, so it is no failure.
+			name:  "handoff stopped by a signal",
+			oldID: orchestratorOldID,
+			expect: func(client *mockSelfupdate.MockHandoffClient, cancel context.CancelFunc) {
+				client.EXPECT().GetContainer(mock.Anything, mock.Anything).
+					RunAndReturn(func(context.Context, container.ContainerID) (*container.Container, error) {
+						cancel()
+
+						return nil, fmt.Errorf("inspect container: %w", context.Canceled)
+					})
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name:  "handoff completes",
+			oldID: orchestratorOldID,
+			expect: func(client *mockSelfupdate.MockHandoffClient, _ context.CancelFunc) {
+				expectHandoffSuccess(client, orchestratorContainer(orchestratorOldID, orchestratorOldName, true))
+			},
+		},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.helperCase, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("WT_ORCHESTRATOR_OLD_ID", tt.oldID)
+			t.Setenv("WT_ORCHESTRATOR_NEW_IMAGE", orchestratorNewImage)
+			t.Setenv("WT_ORCHESTRATOR_ORIGINAL_NAME", orchestratorOriginalName)
+			t.Setenv("WT_ORCHESTRATOR_CONTAINER_CHAIN", "")
+			t.Setenv("WT_ORCHESTRATOR_CLEANUP", "")
+
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunOrchestrator_Exit$", "-test.v=false")
+			client := mockSelfupdate.NewMockHandoffClient(t)
+			tt.expect(client, cancel)
 
-			cmd.Env = append(os.Environ(), orchestratorHelperEnv+"="+tt.helperCase)
+			log, logBuf := logcapture.NewJSON(zerolog.DebugLevel)
 
-			out, err := cmd.CombinedOutput()
-
-			exitCode := 0
-
-			var exitErr *exec.ExitError
-
-			switch {
-			case errors.As(err, &exitErr):
-				exitCode = exitErr.ExitCode()
-			default:
-				require.NoError(t, err, "output:\n%s", out)
-			}
-
-			assert.Equal(t, tt.wantExitCode, exitCode, "output:\n%s", out)
-			assert.Contains(t, string(out), tt.wantOutput)
+			err := RunOrchestrator(log, ctx, client)
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, tt.wantErrorLogs, logcapture.Messages(t, logBuf.String(), "error"))
 		})
 	}
-}
-
-// runOrchestratorHelper runs RunOrchestrator in the re-executed test binary
-// for the named case, logging to stderr so the parent can read the outcome.
-func runOrchestratorHelper(t *testing.T, helperCase string) {
-	t.Helper()
-
-	log := logging.New(os.Stderr, logging.DebugLevel)
-	client := mockSelfupdate.NewMockHandoffClient(t)
-
-	if helperCase != "missing-env" {
-		t.Setenv("WT_ORCHESTRATOR_OLD_ID", orchestratorOldID)
-		t.Setenv("WT_ORCHESTRATOR_NEW_IMAGE", orchestratorNewImage)
-		t.Setenv("WT_ORCHESTRATOR_ORIGINAL_NAME", orchestratorOriginalName)
-	}
-
-	old := orchestratorContainer(orchestratorOldID, orchestratorOldName, true)
-
-	switch helperCase {
-	case "missing-env":
-		t.Setenv("WT_ORCHESTRATOR_OLD_ID", "")
-	case "handoff-fails":
-		client.EXPECT().GetContainer(mock.Anything, mock.Anything).Return(nil, errOrchestratorTestDocker)
-	case "handoff-succeeds":
-		expectOldInspect(client, old)
-		client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-		client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-		client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
-		expectNewRunning(client, true)
-		client.EXPECT().RemoveContainer(mock.Anything, old).Return(nil)
-	default:
-		panic(fmt.Sprintf("unknown orchestrator helper case %q", helperCase))
-	}
-
-	RunOrchestrator(log, context.Background(), client)
 }
