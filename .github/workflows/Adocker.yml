@@ -19,6 +19,8 @@ jobs:
         run: |
           LOWER_NAME=$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]')
           echo "LOWER_NAME=$LOWER_NAME" >> $GITHUB_ENV
+          CONTAINER_NAME=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
+          echo "CONTAINER_NAME=$CONTAINER_NAME" >> $GITHUB_ENV
           VERSION=${GITHUB_REF#refs/tags/v}
           echo "VERSION=$VERSION" >> $GITHUB_ENV
 
@@ -44,4 +46,12 @@ jobs:
           push: true
           tags: |
             ghcr.io/${{ env.LOWER_NAME }}:latest
+
+      - name: 清理未打标签的旧镜像版本
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: ${{ env.CONTAINER_NAME }}
+          package-type: "container"
+          min-versions-to-keep: 3
+          delete-only-untagged-versions: "true"
 
