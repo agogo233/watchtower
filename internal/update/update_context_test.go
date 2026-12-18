@@ -18,6 +18,7 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	"github.com/nicholas-fedor/watchtower/internal/container/filters"
 	"github.com/nicholas-fedor/watchtower/internal/container/oci"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 	"github.com/nicholas-fedor/watchtower/internal/update/cleanup"
@@ -413,8 +414,8 @@ func runErrorPropagationTest(
 		client.TestData.ListContainersError = errorToReturn
 	case "StopContainer":
 		client.TestData.StopContainerError = errorToReturn
-	case "StartContainer":
-		client.TestData.StartContainerError = errorToReturn
+	case "StartContainerByID":
+		client.TestData.StartContainerByIDError = errorToReturn
 	}
 
 	report, cleanupImageInfos, err := update(newTestLogger(t), t.Context(), client, updateParams.Params{Cleanup: true}, ratelimit.New())
@@ -490,13 +491,13 @@ func TestUpdateAction_ErrorPropagationContextErrors(t *testing.T) {
 		})
 	})
 
-	t.Run("StartContainer context error", func(t *testing.T) {
+	t.Run("StartContainerByID context error", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			report, cleanupImageInfos, err := runErrorPropagationTest(
 				t,
 				context.Canceled,
 				allStale,
-				"StartContainer",
+				"StartContainerByID",
 			)
 
 			synctest.Wait()
@@ -709,8 +710,8 @@ func TestUpdate_CanceledStalenessPhaseEndsWithOneError(t *testing.T) {
 			name: "during a check",
 			expect: func(client *mockUpdate.MockClient, app *container.Container, cancel context.CancelFunc) {
 				client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{app}, nil).Once()
-				client.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything).RunAndReturn(
-					func(ctx context.Context, _ *container.Container, _ updateConfig.Policy) (bool, container.ImageID, string, error) {
+				client.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything, mock.Anything).RunAndReturn(
+					func(ctx context.Context, _ *container.Container, _ updateConfig.Policy, _ *auth.Session) (bool, container.ImageID, string, error) {
 						cancel()
 
 						return false, "", "", ctx.Err()
@@ -804,8 +805,8 @@ func TestUpdate_StalenessCheckErrorsWhenTheSessionEnds(t *testing.T) {
 				app := skipTestContainer("app-id", "app", nil)
 				client := newMockClient(t)
 				client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{app}, nil).Once()
-				client.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything).RunAndReturn(
-					func(ctx context.Context, _ *container.Container, _ updateConfig.Policy) (bool, container.ImageID, string, error) {
+				client.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything, mock.Anything).RunAndReturn(
+					func(ctx context.Context, _ *container.Container, _ updateConfig.Policy, _ *auth.Session) (bool, container.ImageID, string, error) {
 						endSession()
 
 						return false, "", "", tt.checkErr(ctx)
@@ -840,14 +841,15 @@ func TestUpdate_StopDuringRestartPlanKeepsTheChecks(t *testing.T) {
 
 	client := mockUpdate.NewMockClient(t)
 	client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{app}, nil).Once()
-	client.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything).
+	client.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil).Once()
+	client.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything, mock.Anything).
 		Return(true, container.ImageID("sha256:new"), "", nil).Once()
 	client.EXPECT().GetImageAnnotations(mock.Anything, mock.Anything).Return(oci.Annotations{}).Once()
-	client.EXPECT().ListNetworkDependents(mock.Anything).RunAndReturn(
-		func(ctx context.Context) ([]*container.Container, error) {
+	client.EXPECT().ListDependents(mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, _ []*container.Container) ([]*container.Container, error) {
 			cancel(errStop)
 
-			return nil, fmt.Errorf("list network dependents: %w", context.Cause(ctx))
+			return nil, fmt.Errorf("list dependents: %w", context.Cause(ctx))
 		},
 	).Once()
 

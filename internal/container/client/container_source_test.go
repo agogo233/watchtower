@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/moby/moby/api/types/storage"
@@ -40,12 +41,14 @@ func Test_listSourceContainers(t *testing.T) {
 	t.Parallel()
 
 	// expectListed expects one container list request filtered by exactly
-	// the given statuses, and answers it with the test container.
+	// the given statuses, and answers it with the test container. It also
+	// expects the list of every container.
 	expectListed := func(api *mockContainer.MockAPIClient, statuses ...string) {
 		api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{Filters: statusFilters(statuses...)}).
 			Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
 				{ID: testContainerID, Names: []string{"/test-container"}, State: "running"},
 			}}, nil).Once()
+		expectImagesInUse(api)
 	}
 
 	// expectInspects expects the inspects of the test container and its image.
@@ -78,7 +81,7 @@ func Test_listSourceContainers(t *testing.T) {
 			expectListed(api, "running")
 			expectInspects(api)
 
-			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{}, nil)
+			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{}, nil, &imageInfoStore{})
 			require.NoError(t, err)
 			require.Len(t, containers, 1)
 		})
@@ -94,7 +97,7 @@ func Test_listSourceContainers(t *testing.T) {
 			expectListed(api, "running", "created", "exited")
 			expectInspects(api)
 
-			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{IncludeStopped: true}, nil)
+			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{IncludeStopped: true}, nil, &imageInfoStore{})
 			require.NoError(t, err)
 			require.Len(t, containers, 1)
 		})
@@ -110,7 +113,7 @@ func Test_listSourceContainers(t *testing.T) {
 			expectListed(api, "running", "restarting")
 			expectInspects(api)
 
-			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{IncludeRestarting: true}, nil)
+			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{IncludeRestarting: true}, nil, &imageInfoStore{})
 			require.NoError(t, err)
 			require.Len(t, containers, 1)
 		})
@@ -126,7 +129,7 @@ func Test_listSourceContainers(t *testing.T) {
 			expectListed(api, "running")
 			expectInspects(api)
 
-			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{}, filters.NoFilter)
+			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{}, filters.NoFilter, &imageInfoStore{})
 			require.NoError(t, err)
 			require.Len(t, containers, 1)
 		})
@@ -139,10 +142,11 @@ func Test_listSourceContainers(t *testing.T) {
 			t.Parallel()
 
 			api := newDockerAPI(t)
+			expectImagesInUse(api)
 			api.EXPECT().ContainerList(mock.Anything, mock.Anything).
 				Return(dockerClient.ContainerListResult{}, notFoundError("page not found")).Once()
 
-			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{}, nil)
+			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{}, nil, &imageInfoStore{})
 			require.NoError(t, err)
 			assert.Empty(t, containers)
 		})
@@ -156,12 +160,12 @@ func Test_listSourceContainers(t *testing.T) {
 
 			api := newDockerAPI(t)
 			expectListed(api, "running")
-			expectMissingImage(api, testContainerID)
+			expectMissingImage(api)
 
 			log, logBuf := logcapture.New(zerolog.WarnLevel)
 			excludeAll := filters.FilterByDisableNames(log, []string{"test-container"}, filters.NoFilter)
 
-			containers, err := listSourceContainers(log, t.Context(), api, ClientOptions{}, excludeAll)
+			containers, err := listSourceContainers(log, t.Context(), api, ClientOptions{}, excludeAll, &imageInfoStore{})
 			require.NoError(t, err)
 			assert.Empty(t, containers)
 			assert.NotContains(t, logBuf.String(), "Failed to retrieve image info")
@@ -172,11 +176,11 @@ func Test_listSourceContainers(t *testing.T) {
 
 			api := newDockerAPI(t)
 			expectListed(api, "running")
-			expectMissingImage(api, testContainerID)
+			expectMissingImage(api)
 
 			log, logBuf := logcapture.New(zerolog.WarnLevel)
 
-			containers, err := listSourceContainers(log, t.Context(), api, ClientOptions{}, nil)
+			containers, err := listSourceContainers(log, t.Context(), api, ClientOptions{}, nil, &imageInfoStore{})
 			require.NoError(t, err)
 			require.Len(t, containers, 1)
 
@@ -281,50 +285,6 @@ func Test_buildListFilterArgs(t *testing.T) {
 	})
 }
 
-// TestStatusFilter verifies that a status filter lists the states it is given
-// and leaves out the restarting state on Podman, which rejects it.
-func TestStatusFilter(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		// podmanRuntime is whether the runtime is Podman.
-		podmanRuntime bool
-		// statuses are the states asked for.
-		statuses []string
-		// want is the filter built for them.
-		want dockerClient.Filters
-	}{
-		{
-			name:     "Docker keeps every state",
-			statuses: []string{"running", "restarting"},
-			want:     dockerClient.Filters{"status": {"running": true, "restarting": true}},
-		},
-		{
-			name:          "Podman leaves out restarting",
-			podmanRuntime: true,
-			statuses:      []string{"running", "exited", "restarting"},
-			want:          dockerClient.Filters{"status": {"running": true, "exited": true}},
-		},
-		{
-			name:          "Podman keeps the other states",
-			podmanRuntime: true,
-			statuses:      []string{"created", "running", "paused", "exited"},
-			want: dockerClient.Filters{
-				"status": {"created": true, "running": true, "paused": true, "exited": true},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			assert.Equal(t, tt.want, statusFilter(tt.podmanRuntime, tt.statuses...))
-		})
-	}
-}
-
 // sourceInspect returns the inspect response of a source container on
 // test-image:latest.
 //
@@ -415,7 +375,7 @@ func TestGetSourceContainer(t *testing.T) {
 			expectInspect(api, testContainerID, sourceInspect("/test-watchtower", true, &dockerContainer.HostConfig{}), nil)
 			expectTestImage(api)
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.NoError(t, err)
 			require.NotNil(t, c)
 			assert.Equal(t, container.ContainerID(testContainerID), c.ID())
@@ -435,7 +395,7 @@ func TestGetSourceContainer(t *testing.T) {
 			api.EXPECT().ImageInspect(mock.Anything, "test-image:latest").
 				Return(dockerClient.ImageInspectResult{}, daemonError("image not found")).Once()
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.NoError(t, err)
 			require.NotNil(t, c)
 			assert.Equal(t, container.ContainerID(testContainerID), c.ID())
@@ -458,7 +418,7 @@ func TestGetSourceContainer(t *testing.T) {
 			expectNamed(api, parentID, "/parent-container")
 			expectTestImage(api)
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.NoError(t, err)
 			require.NotNil(t, c)
 			assert.Equal(t, dockerContainer.NetworkMode("container:parent-container"), c.ContainerInfo().HostConfig.NetworkMode)
@@ -486,7 +446,7 @@ func TestGetSourceContainer(t *testing.T) {
 
 				log, logBuf := logcapture.NewJSON(zerolog.DebugLevel)
 
-				c, err := getSourceContainer(log, t.Context(), api, testContainerID, nil)
+				c, err := getSourceContainer(log, t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 				require.NoError(t, err)
 				assert.Equal(t, dockerContainer.NetworkMode("container:"+parentID), c.ContainerInfo().HostConfig.NetworkMode)
 
@@ -512,7 +472,7 @@ func TestGetSourceContainer(t *testing.T) {
 			expectNamed(api, appID, "/nextcloud-app")
 			expectTestImage(api)
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.NoError(t, err)
 			assert.Equal(t, []string{"nextcloud-app:rw"}, c.ContainerInfo().HostConfig.VolumesFrom)
 			assert.Equal(t, []string{"nextcloud-app:rw"}, c.GetCreateHostConfig().VolumesFrom)
@@ -526,7 +486,7 @@ func TestGetSourceContainer(t *testing.T) {
 			expectMissing(api, appID)
 			expectTestImage(api)
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.NoError(t, err)
 			assert.Equal(t, []string{appID}, c.ContainerInfo().HostConfig.VolumesFrom)
 		})
@@ -539,7 +499,7 @@ func TestGetSourceContainer(t *testing.T) {
 			expectNamed(api, appID, "/nextcloud-app")
 			expectTestImage(api)
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.NoError(t, err)
 			assert.Equal(t, []string{"nextcloud-app:ro"}, c.ContainerInfo().HostConfig.VolumesFrom)
 		})
@@ -553,7 +513,7 @@ func TestGetSourceContainer(t *testing.T) {
 			expectNamed(api, dbID, "/nextcloud-db")
 			expectTestImage(api)
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.NoError(t, err)
 			assert.Equal(t, []string{"nextcloud-app:rw", "nextcloud-db"}, c.ContainerInfo().HostConfig.VolumesFrom)
 		})
@@ -574,7 +534,7 @@ func TestGetSourceContainer(t *testing.T) {
 			expectMissing(api, missingID)
 			expectTestImage(api)
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.NoError(t, err)
 			assert.Equal(t, []string{"/var/www/html", "/config"}, c.VolumesFromDestinations())
 		})
@@ -588,7 +548,7 @@ func TestGetSourceContainer(t *testing.T) {
 			expectMissing(api, missingID)
 			expectTestImage(api)
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.NoError(t, err)
 			assert.Equal(t, []string{"nextcloud-app:rw", missingID}, c.ContainerInfo().HostConfig.VolumesFrom)
 		})
@@ -603,7 +563,7 @@ func TestGetSourceContainer(t *testing.T) {
 			api := newDockerAPI(t)
 			expectInspect(api, "invalid-container-id", dockerContainer.InspectResponse{}, notFoundError("No such container"))
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, "invalid-container-id", nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, "invalid-container-id", newImageLookup(&imageInfoStore{}))
 			require.ErrorContains(t, err, "failed to inspect container")
 			assert.Nil(t, c)
 		})
@@ -618,7 +578,7 @@ func TestGetSourceContainer(t *testing.T) {
 			api := newDockerAPI(t)
 			expectInspect(api, testContainerID, dockerContainer.InspectResponse{}, daemonError("gateway timeout"))
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.ErrorContains(t, err, "failed to inspect container")
 			assert.Nil(t, c)
 		})
@@ -635,27 +595,19 @@ func TestGetSourceContainer(t *testing.T) {
 			expectInspect(api, testContainerID, dockerContainer.InspectResponse{},
 				errors.New("invalid character 'j' looking for beginning of value"))
 
-			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, nil)
+			c, err := getSourceContainer(newTestLogger(t), t.Context(), api, testContainerID, newImageLookup(&imageInfoStore{}))
 			require.ErrorContains(t, err, "failed to inspect container")
 			assert.Nil(t, c)
 		})
 	})
 }
 
-// Test_stopAndRemoveSourceContainer verifies that a running container is
-// stopped with its signal and timeout and then force-removed, with volumes
-// when asked, that a container Docker removes on exit is only stopped, and
-// that stop and remove failures are reported.
+// Test_stopAndRemoveSourceContainer verifies that the function stops a running
+// container with its signal and timeout and then force-removes it, with
+// volumes when asked. It stops a container Docker removes on exit and waits
+// until Docker has removed it. It also reports stop and remove failures.
 func Test_stopAndRemoveSourceContainer(t *testing.T) {
 	t.Parallel()
-
-	// expectRemove expects one forced removal of the mock container and
-	// answers it with err.
-	expectRemove := func(api *mockContainer.MockAPIClient, removeVolumes bool, err error) {
-		api.EXPECT().
-			ContainerRemove(mock.Anything, mockContainerID, dockerClient.ContainerRemoveOptions{Force: true, RemoveVolumes: removeVolumes}).
-			Return(dockerClient.ContainerRemoveResult{}, err).Once()
-	}
 
 	// running returns a running container with the given updates.
 	running := func(updates ...containerfixture.Update) *container.Container {
@@ -715,25 +667,290 @@ func Test_stopAndRemoveSourceContainer(t *testing.T) {
 			api := newDockerAPI(t)
 			expectStop(api, mockContainerID, 10, nil)
 			expectRemove(api, false, daemonError("remove failed"))
+			expectInspect(api, mockContainerID, inspectedIn(dockerContainer.StateExited), nil)
 
 			err := stopAndRemoveSourceContainer(newTestLogger(t), t.Context(), api, running(), 10*time.Second, false)
 			require.ErrorContains(t, err, "failed to remove container")
 		})
 	})
 
+	// A removal call that fails may leave the daemon removing the container,
+	// or the container dead. The function counts the container as removed
+	// once the daemon finishes removing it.
+	t.Run("removal call fails", func(t *testing.T) {
+		t.Parallel()
+
+		deadline := fmt.Errorf("remove container: %w", context.DeadlineExceeded)
+		retryErr := daemonError("driver failed to remove root filesystem")
+
+		settles := []struct {
+			name string
+			// state is the container's state after the failed call, nil for
+			// a container the daemon no longer has.
+			state *dockerContainer.ContainerState
+			// wait is the outcome of the wait for a removal under way.
+			wait *dockerContainer.WaitResponse
+			// retries expects a second forced removal.
+			retries bool
+			// retryFails fails the second forced removal.
+			retryFails bool
+			// wantErr expects the removal to fail.
+			wantErr bool
+		}{
+			{name: "should count a container the daemon removed anyway as removed"},
+			{name: "should wait for a removal under way", state: new(dockerContainer.StateRemoving), wait: &removedWait},
+			{name: "should report a removal under way that fails", state: new(dockerContainer.StateRemoving), wait: &failedRemovalWait, wantErr: true},
+			{name: "should remove a dead container once more", state: new(dockerContainer.StateDead), retries: true},
+			{name: "should report a dead container it cannot remove", state: new(dockerContainer.StateDead), retries: true, retryFails: true, wantErr: true},
+			{name: "should report a container the daemon still has", state: new(dockerContainer.StateExited), wantErr: true},
+		}
+
+		for _, tt := range settles {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				api := newDockerAPI(t)
+				expectStop(api, mockContainerID, 10, nil)
+				expectRemove(api, true, deadline)
+
+				if tt.state == nil {
+					expectInspect(api, mockContainerID, dockerContainer.InspectResponse{}, notFoundError("No such container: "+mockContainerID))
+				} else {
+					expectInspect(api, mockContainerID, inspectedIn(*tt.state), nil)
+				}
+
+				if tt.wait != nil {
+					expectWait(api, tt.wait, nil)
+				}
+
+				if tt.retries {
+					var err error
+					if tt.retryFails {
+						err = retryErr
+					}
+
+					expectRemove(api, true, err)
+				}
+
+				err := stopAndRemoveSourceContainer(newTestLogger(t), t.Context(), api, running(), 10*time.Second, true)
+				if tt.wantErr {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+
+					if tt.retryFails {
+						require.ErrorContains(t, err, retryErr.Error())
+					}
+
+					return
+				}
+
+				require.NoError(t, err)
+			})
+		}
+
+		t.Run("should settle with a context the failed call has not used up", func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+
+			api := newDockerAPI(t)
+			expectStop(api, mockContainerID, 10, nil)
+			expectRemove(api, true, context.Canceled).Run(func(mock.Arguments) { cancel() })
+
+			var inspectCtxErr error
+
+			api.EXPECT().ContainerInspect(mock.Anything, mockContainerID, dockerClient.ContainerInspectOptions{}).
+				RunAndReturn(func(ctx context.Context, _ string, _ dockerClient.ContainerInspectOptions) (dockerClient.ContainerInspectResult, error) {
+					inspectCtxErr = ctx.Err()
+
+					return dockerClient.ContainerInspectResult{}, notFoundError("No such container: " + mockContainerID)
+				}).Once()
+
+			err := stopAndRemoveSourceContainer(newTestLogger(t), ctx, api, running(), 10*time.Second, true)
+			require.NoError(t, err)
+			assert.NoError(t, inspectCtxErr)
+		})
+
+		t.Run("should give up on a removal under way after a minute", func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				api := newDockerAPI(t)
+				expectStop(api, mockContainerID, 10, nil)
+				expectRemove(api, true, deadline)
+				expectInspect(api, mockContainerID, inspectedIn(dockerContainer.StateRemoving), nil)
+				expectWait(api, nil, nil)
+
+				start := time.Now()
+
+				err := stopAndRemoveSourceContainer(newTestLogger(t), t.Context(), api, running(), 10*time.Second, true)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, time.Minute, time.Since(start))
+			})
+		})
+	})
+
 	t.Run("container has AutoRemove enabled", func(t *testing.T) {
 		t.Parallel()
 
-		t.Run("should stop but skip removal when running", func(t *testing.T) {
+		// The function waits for Docker to remove a running AutoRemove
+		// container after it stops. It removes the container itself when that
+		// removal or the wait fails. A container Docker removed in the
+		// meantime counts as removed.
+		waits := []struct {
+			name     string
+			response *dockerContainer.WaitResponse
+			err      error
+			// removes expects an explicit removal.
+			removes bool
+			// removeErr is the explicit removal's error.
+			removeErr error
+			// wantErr is the error text expected, empty for none.
+			wantErr string
+		}{
+			{name: "should wait for Docker to remove it", response: &removedWait},
+			{name: "should remove it when Docker's removal failed", response: &failedRemovalWait, removes: true},
+			{name: "should remove it when the wait fails", err: daemonError("server error"), removes: true},
+			{
+				name:      "should count a container Docker removed meanwhile as removed",
+				err:       daemonError("server error"),
+				removes:   true,
+				removeErr: notFoundError("No such container: " + mockContainerID),
+			},
+			{
+				name:      "should report an explicit removal that fails",
+				response:  &failedRemovalWait,
+				removes:   true,
+				removeErr: daemonError("removal failed"),
+				wantErr:   "failed to remove container: Error response from daemon: removal failed",
+			},
+		}
+
+		for _, tt := range waits {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				api := newDockerAPI(t)
+				expectStop(api, mockContainerID, 10, nil)
+				expectWait(api, tt.response, tt.err)
+
+				if tt.removes {
+					expectRemove(api, true, tt.removeErr)
+				}
+
+				if tt.wantErr != "" {
+					expectInspect(api, mockContainerID, inspectedIn(dockerContainer.StateExited), nil)
+				}
+
+				err := stopAndRemoveSourceContainer(newTestLogger(t), t.Context(), api, running(containerfixture.WithAutoRemove(true)), 10*time.Second, true)
+				if tt.wantErr == "" {
+					require.NoError(t, err)
+
+					return
+				}
+
+				require.EqualError(t, err, tt.wantErr)
+			})
+		}
+
+		t.Run("should drain a wait it leaves unread", func(t *testing.T) {
 			t.Parallel()
 
-			// Docker removes an AutoRemove container after it stops, so only
-			// the stop is expected.
+			// The stop finds the container already gone and returns before
+			// reading the wait's outcome. A wait left blocked fails the bubble.
+			synctest.Test(t, func(t *testing.T) {
+				api := newDockerAPI(t)
+				expectWait(api, &removedWait, nil)
+				expectStop(api, mockContainerID, 10, notFoundError("No such container: "+mockContainerID))
+
+				err := stopAndRemoveSourceContainer(newTestLogger(t), t.Context(), api, running(containerfixture.WithAutoRemove(true)), 10*time.Second, true)
+				require.True(t, cerrdefs.IsNotFound(err), "error: %v", err)
+			})
+		})
+
+		t.Run("should register the wait before the stop", func(t *testing.T) {
+			t.Parallel()
+
+			// A wait registered after the stop could miss a removal that
+			// fails before it, and then wait for a removal that never comes.
 			api := newDockerAPI(t)
-			expectStop(api, mockContainerID, 10, nil)
+			mock.InOrder(
+				expectWait(api, &removedWait, nil),
+				expectStop(api, mockContainerID, 10, nil),
+			)
 
 			err := stopAndRemoveSourceContainer(newTestLogger(t), t.Context(), api, running(containerfixture.WithAutoRemove(true)), 10*time.Second, true)
 			require.NoError(t, err)
+		})
+
+		t.Run("should end the wait in time for its own removal before the deadline", func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+
+				api := newDockerAPI(t)
+				expectStop(api, mockContainerID, 10, nil)
+				expectWait(api, nil, nil)
+
+				var removeCtxErr error
+
+				expectRemove(api, true, nil).Run(func(args mock.Arguments) {
+					removeCtxErr = args.Get(0).(context.Context).Err()
+				})
+
+				start := time.Now()
+
+				err := stopAndRemoveSourceContainer(newTestLogger(t), ctx, api, running(containerfixture.WithAutoRemove(true)), 10*time.Second, true)
+				require.NoError(t, err)
+				assert.Equal(t, 20*time.Second, time.Since(start), "the wait leaves 10 seconds before the deadline")
+				assert.NoError(t, removeCtxErr, "the removal runs before the deadline")
+			})
+		})
+
+		t.Run("should not wait for a daemon that does not accept the wait", func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				api := newDockerAPI(t)
+				api.EXPECT().ContainerWait(mock.Anything, mockContainerID, dockerClient.ContainerWaitOptions{
+					Condition: dockerContainer.WaitConditionRemoved,
+				}).RunAndReturn(func(ctx context.Context, _ string, _ dockerClient.ContainerWaitOptions) dockerClient.ContainerWaitResult {
+					// The daemon never answers. The call returns only when its
+					// context ends.
+					<-ctx.Done()
+
+					errs := make(chan error, 1)
+					errs <- ctx.Err()
+
+					return dockerClient.ContainerWaitResult{Result: make(chan dockerContainer.WaitResponse), Error: errs}
+				}).Once()
+				expectStop(api, mockContainerID, 10, nil)
+				expectRemove(api, true, nil)
+
+				start := time.Now()
+
+				err := stopAndRemoveSourceContainer(newTestLogger(t), t.Context(), api, running(containerfixture.WithAutoRemove(true)), 10*time.Second, true)
+				require.NoError(t, err)
+				assert.Equal(t, 10*time.Second, time.Since(start))
+			})
+		})
+
+		t.Run("should remove it after a minute without Docker's removal", func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				api := newDockerAPI(t)
+				expectStop(api, mockContainerID, 10, nil)
+				expectWait(api, nil, nil)
+				expectRemove(api, true, nil)
+
+				start := time.Now()
+
+				err := stopAndRemoveSourceContainer(newTestLogger(t), t.Context(), api, running(containerfixture.WithAutoRemove(true)), 10*time.Second, true)
+				require.NoError(t, err)
+				assert.Equal(t, time.Minute, time.Since(start))
+			})
 		})
 
 		t.Run("should remove explicitly when not running", func(t *testing.T) {
@@ -1029,32 +1246,43 @@ func TestCloneImageInspect_IsolatesMutations(t *testing.T) {
 	require.Nil(t, cloneImageInspect(nil))
 }
 
-// newImageInspectFailAPI returns a mocked Docker API that lists one running
-// container and fails the inspect of its image with err.
+// newListingAPI returns a mocked Docker API that lists one running container
+// of the image imageID and answers the inspect of that image once. The list of
+// every container, which a listing that succeeds makes, also has containers
+// of the other images in use.
 //
 // Parameters:
 //   - t: Test the mock belongs to.
-//   - err: Error the image inspect fails with.
+//   - imageID: ID of the container's image.
+//   - err: Error the image inspect fails with, or nil to return image info with
+//     the image's ID.
+//   - otherImagesInUse: IDs of the images other containers run.
 //
 // Returns:
 //   - *mockContainer.MockAPIClient: Mocked Docker API.
-func newImageInspectFailAPI(t *testing.T, err error) *mockContainer.MockAPIClient {
+func newListingAPI(t *testing.T, imageID string, err error, otherImagesInUse ...string) *mockContainer.MockAPIClient {
 	t.Helper()
 
 	api := newDockerAPI(t)
+	expectImagesInUse(api, append([]string{imageID}, otherImagesInUse...)...).Maybe()
 	api.EXPECT().ContainerList(mock.Anything, mock.Anything).
 		Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{{ID: testContainerID}}}, nil).Once()
 	api.EXPECT().ContainerInspect(mock.Anything, testContainerID, dockerClient.ContainerInspectOptions{}).
 		Return(dockerClient.ContainerInspectResult{Container: dockerContainer.InspectResponse{
 			ID:         testContainerID,
 			Name:       "/app",
-			Image:      "sha256:image",
+			Image:      imageID,
 			State:      &dockerContainer.State{Running: true},
 			Config:     &dockerContainer.Config{Image: "app:latest"},
 			HostConfig: &dockerContainer.HostConfig{},
 		}}, nil).Once()
-	api.EXPECT().ImageInspect(mock.Anything, "sha256:image").
-		Return(dockerClient.ImageInspectResult{}, err).Once()
+
+	result := dockerClient.ImageInspectResult{}
+	if err == nil {
+		result = inspected(imageID)
+	}
+
+	api.EXPECT().ImageInspect(mock.Anything, imageID).Return(result, err).Once()
 
 	return api
 }
@@ -1101,9 +1329,9 @@ func TestListSourceContainers_ImageInspectFailure(t *testing.T) {
 			var out bytes.Buffer
 
 			log := zerolog.New(&out).Level(zerolog.WarnLevel)
-			api := newImageInspectFailAPI(t, tt.inspectErr)
+			api := newListingAPI(t, "sha256:image", tt.inspectErr)
 
-			containers, err := listSourceContainers(&log, t.Context(), api, ClientOptions{}, nil)
+			containers, err := listSourceContainers(&log, t.Context(), api, ClientOptions{}, nil, &imageInfoStore{})
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -1120,6 +1348,145 @@ func TestListSourceContainers_ImageInspectFailure(t *testing.T) {
 			assert.Contains(t, out.String(), "Failed to retrieve image info")
 		})
 	}
+}
+
+// TestListSourceContainers_imagesInUse verifies that a listing stores the image
+// info of the images in use by the containers it finds, including the ones the
+// filter leaves out, and that stored image info stands in when a later inspect
+// of the same image fails. The containerd image store deletes a rebuilt image
+// while a container still runs it. A canceled inspect still ends the listing.
+// A listing keeps the image info of an image a container outside the listing
+// runs and drops the image info of an unused image. A failed list of every
+// container keeps all the stored image info and adds the listing's.
+func TestListSourceContainers_imagesInUse(t *testing.T) {
+	t.Parallel()
+
+	notFound := fmt.Errorf("no such image: %w", cerrdefs.ErrNotFound)
+	excludeAll := func(filters.FilterableContainer) bool { return false }
+
+	t.Run("stored image info stands in for a deleted image", func(t *testing.T) {
+		t.Parallel()
+
+		imagesInUse := &imageInfoStore{}
+
+		_, err := listSourceContainers(newTestLogger(t), t.Context(), newListingAPI(t, "sha256:image", nil), ClientOptions{}, excludeAll, imagesInUse)
+		require.NoError(t, err)
+
+		log, out := logcapture.New(zerolog.DebugLevel)
+
+		containers, err := listSourceContainers(log, t.Context(), newListingAPI(t, "sha256:image", notFound), ClientOptions{}, nil, imagesInUse)
+		require.NoError(t, err)
+		require.Len(t, containers, 1)
+		require.True(t, containers[0].HasImageInfo())
+		assert.Equal(t, "sha256:image", containers[0].ImageInfo().ID)
+		assert.Contains(t, out.String(), "Using image info from an earlier listing")
+		assert.NotContains(t, out.String(), "Failed to retrieve image info")
+
+		info, ok := imagesInUse.lookup("sha256:image")
+		require.True(t, ok, "the restored image info was dropped")
+		assert.Equal(t, "sha256:image", info.ID)
+	})
+
+	t.Run("a canceled inspect ends the listing", func(t *testing.T) {
+		t.Parallel()
+
+		imagesInUse := &imageInfoStore{}
+		imagesInUse.add("sha256:image", &dockerImage.InspectResponse{ID: "sha256:image"})
+
+		containers, err := listSourceContainers(newTestLogger(t), t.Context(),
+			newListingAPI(t, "sha256:image", fmt.Errorf("request canceled: %w", context.Canceled)), ClientOptions{}, nil, imagesInUse)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, containers)
+	})
+
+	t.Run("image info of an image no listed container uses is dropped", func(t *testing.T) {
+		t.Parallel()
+
+		imagesInUse := &imageInfoStore{}
+		imagesInUse.add("sha256:image", &dockerImage.InspectResponse{ID: "sha256:image"})
+
+		_, err := listSourceContainers(newTestLogger(t), t.Context(), newListingAPI(t, "sha256:other", nil), ClientOptions{}, nil, imagesInUse)
+		require.NoError(t, err)
+
+		_, ok := imagesInUse.lookup("sha256:image")
+		assert.False(t, ok)
+
+		_, ok = imagesInUse.lookup("sha256:other")
+		assert.True(t, ok)
+	})
+
+	t.Run("image info of an image a container outside the listing runs is kept", func(t *testing.T) {
+		t.Parallel()
+
+		imagesInUse := &imageInfoStore{}
+		imagesInUse.add("sha256:stopped", &dockerImage.InspectResponse{ID: "sha256:stopped"})
+
+		_, err := listSourceContainers(newTestLogger(t), t.Context(),
+			newListingAPI(t, "sha256:image", nil, "sha256:stopped"), ClientOptions{}, nil, imagesInUse)
+		require.NoError(t, err)
+
+		_, ok := imagesInUse.lookup("sha256:stopped")
+		assert.True(t, ok)
+	})
+
+	t.Run("a failed list of every container keeps the stored image info and adds the listing's", func(t *testing.T) {
+		t.Parallel()
+
+		imagesInUse := &imageInfoStore{}
+		imagesInUse.add("sha256:stored", &dockerImage.InspectResponse{ID: "sha256:stored"})
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{All: true}).
+			Return(dockerClient.ContainerListResult{}, daemonError("list failed")).Once()
+		api.EXPECT().ContainerList(mock.Anything, mock.Anything).
+			Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{{ID: testContainerID}}}, nil).Once()
+		api.EXPECT().ContainerInspect(mock.Anything, testContainerID, dockerClient.ContainerInspectOptions{}).
+			Return(dockerClient.ContainerInspectResult{Container: dockerContainer.InspectResponse{
+				ID:         testContainerID,
+				Name:       "/app",
+				Image:      "sha256:image",
+				State:      &dockerContainer.State{Running: true},
+				Config:     &dockerContainer.Config{Image: "app:latest"},
+				HostConfig: &dockerContainer.HostConfig{},
+			}}, nil).Once()
+		api.EXPECT().ImageInspect(mock.Anything, "sha256:image").Return(inspected("sha256:image"), nil).Once()
+
+		containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{}, nil, imagesInUse)
+		require.NoError(t, err)
+		require.Len(t, containers, 1)
+
+		_, ok := imagesInUse.lookup("sha256:stored")
+		assert.True(t, ok, "the stored image info was dropped")
+
+		_, ok = imagesInUse.lookup("sha256:image")
+		assert.True(t, ok, "the listing's image info was not added")
+	})
+}
+
+// TestImageInfoStore_refresh verifies that a refresh keeps the image info added
+// after its listing began, since that listing cannot have seen the container
+// the image info belongs to, and drops the image info of unused images added
+// earlier.
+func TestImageInfoStore_refresh(t *testing.T) {
+	t.Parallel()
+
+	imagesInUse := &imageInfoStore{}
+	imagesInUse.add("sha256:earlier", &dockerImage.InspectResponse{ID: "sha256:earlier"})
+
+	since := imagesInUse.adds()
+	imagesInUse.add("sha256:during", &dockerImage.InspectResponse{ID: "sha256:during"})
+	imagesInUse.refresh(map[string]*dockerImage.InspectResponse{}, map[string]struct{}{}, since)
+
+	_, ok := imagesInUse.lookup("sha256:during")
+	assert.True(t, ok, "image info added during the listing was dropped")
+
+	_, ok = imagesInUse.lookup("sha256:earlier")
+	assert.False(t, ok, "image info of an image no container runs was kept")
+
+	imagesInUse.refresh(map[string]*dockerImage.InspectResponse{}, map[string]struct{}{}, imagesInUse.adds())
+
+	_, ok = imagesInUse.lookup("sha256:during")
+	assert.False(t, ok, "a later listing kept image info no container runs")
 }
 
 // TestListSourceContainers_ContainerInspectFailure verifies that a failed
@@ -1152,11 +1519,12 @@ func TestListSourceContainers_ContainerInspectFailure(t *testing.T) {
 			t.Parallel()
 
 			api := newDockerAPI(t)
+			expectImagesInUse(api).Maybe()
 			api.EXPECT().ContainerList(mock.Anything, mock.Anything).
 				Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{{ID: testContainerID}}}, nil).Once()
 			expectInspect(api, testContainerID, dockerContainer.InspectResponse{}, tt.inspectErr)
 
-			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{}, nil)
+			containers, err := listSourceContainers(newTestLogger(t), t.Context(), api, ClientOptions{}, nil, &imageInfoStore{})
 
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
@@ -1173,6 +1541,31 @@ func TestListSourceContainers_ContainerInspectFailure(t *testing.T) {
 	}
 }
 
+// Results of a wait for a container's removal.
+var (
+	// removedWait reports that Docker removed the container.
+	removedWait = dockerContainer.WaitResponse{Error: nil, StatusCode: 0}
+	// failedRemovalWait reports that Docker failed to remove the container.
+	failedRemovalWait = dockerContainer.WaitResponse{
+		Error:      &dockerContainer.WaitExitError{Message: "driver failed to remove root filesystem"},
+		StatusCode: 0,
+	}
+)
+
+// inspectedIn returns inspect data of the mock container in a state.
+//
+// Parameters:
+//   - state: The container's state.
+//
+// Returns:
+//   - dockerContainer.InspectResponse: The inspect data.
+func inspectedIn(state dockerContainer.ContainerState) dockerContainer.InspectResponse {
+	return dockerContainer.InspectResponse{
+		ID:    mockContainerID,
+		State: &dockerContainer.State{Status: state, Dead: state == dockerContainer.StateDead},
+	}
+}
+
 // expectStop expects one stop of the container with the default stop signal
 // and the given timeout, and answers it with err.
 //
@@ -1181,40 +1574,94 @@ func TestListSourceContainers_ContainerInspectFailure(t *testing.T) {
 //   - containerID: ID of the container to stop.
 //   - timeout: Stop timeout in seconds.
 //   - err: Error the stop returns, nil for a successful stop.
-func expectStop(api *mockContainer.MockAPIClient, containerID string, timeout int, err error) {
-	api.EXPECT().ContainerStop(mock.Anything, containerID, dockerClient.ContainerStopOptions{
+//
+// Returns:
+//   - *mock.Call: The expectation, for ordering it against others.
+func expectStop(api *mockContainer.MockAPIClient, containerID string, timeout int, err error) *mock.Call {
+	return api.EXPECT().ContainerStop(mock.Anything, containerID, dockerClient.ContainerStopOptions{
 		Signal:  defaultStopSignal,
 		Timeout: &timeout,
 	}).Return(dockerClient.ContainerStopResult{}, err).Once()
 }
 
+// expectRemove expects one forced removal of the mock container and answers
+// it with err.
+//
+// Parameters:
+//   - api: Mocked Docker API.
+//   - removeVolumes: Whether the removal also removes anonymous volumes.
+//   - err: Error the removal returns, nil for a successful removal.
+//
+// Returns:
+//   - *mock.Call: The expectation, for adding a check of its arguments.
+func expectRemove(api *mockContainer.MockAPIClient, removeVolumes bool, err error) *mock.Call {
+	return api.EXPECT().
+		ContainerRemove(mock.Anything, mockContainerID, dockerClient.ContainerRemoveOptions{Force: true, RemoveVolumes: removeVolumes}).
+		Return(dockerClient.ContainerRemoveResult{}, err).Once()
+}
+
+// expectWait expects one wait for the mock container's removal that ends with
+// the response or the error passed to it. With neither, the wait ends only
+// with the error of its context. As in the Docker client, a goroutine sends
+// the outcome and blocks until the caller reads it.
+//
+// Parameters:
+//   - api: Mocked Docker API.
+//   - response: Result the wait returns, or nil.
+//   - err: Error the wait returns when the caller passes no result, or nil.
+//
+// Returns:
+//   - *mock.Call: The expectation, for ordering it against others.
+func expectWait(api *mockContainer.MockAPIClient, response *dockerContainer.WaitResponse, err error) *mock.Call {
+	return api.EXPECT().ContainerWait(mock.Anything, mockContainerID, dockerClient.ContainerWaitOptions{
+		Condition: dockerContainer.WaitConditionRemoved,
+	}).RunAndReturn(func(ctx context.Context, _ string, _ dockerClient.ContainerWaitOptions) dockerClient.ContainerWaitResult {
+		result := make(chan dockerContainer.WaitResponse)
+		errs := make(chan error, 1)
+
+		go func() {
+			switch {
+			case response != nil:
+				result <- *response
+			case err != nil:
+				errs <- err
+			default:
+				<-ctx.Done()
+
+				errs <- ctx.Err()
+			}
+		}()
+
+		return dockerClient.ContainerWaitResult{Result: result, Error: errs}
+	}).Once()
+}
+
 // stopRemoveContainer returns a container in the given state for the stop and
 // remove tests.
-func stopRemoveContainer(running, autoRemove bool) *container.Container {
+func stopRemoveContainer(running bool) *container.Container {
 	return container.NewContainer(nil, &dockerContainer.InspectResponse{
 		ID:         testContainerID,
 		Name:       "/app",
 		State:      &dockerContainer.State{Running: running},
 		Config:     &dockerContainer.Config{Image: "app:latest"},
-		HostConfig: &dockerContainer.HostConfig{AutoRemove: autoRemove},
+		HostConfig: &dockerContainer.HostConfig{AutoRemove: false},
 	}, nil)
 }
 
 // TestStopAndRemoveSourceContainer_NotFound verifies that a container which no
 // longer exists before Watchtower stops or removes it is reported as not
-// found, while a container that disappears only after Watchtower stopped it,
-// such as one Docker removes on exit, counts as stopped and removed.
+// found, while a container that disappears only after Watchtower stopped it
+// counts as stopped and removed.
 func TestStopAndRemoveSourceContainer_NotFound(t *testing.T) {
 	t.Parallel()
 
 	notFound := fmt.Errorf("no such container: %w", cerrdefs.ErrNotFound)
 
 	tests := []struct {
-		name       string
-		running    bool
-		autoRemove bool
-		stopErr    error
-		removeErr  error
+		name      string
+		running   bool
+		stopErr   error
+		removeErr error
 		// wantNotFound expects a not-found error. Otherwise no error is expected.
 		wantNotFound bool
 		// wantRemoved expects the container to be removed.
@@ -1224,7 +1671,6 @@ func TestStopAndRemoveSourceContainer_NotFound(t *testing.T) {
 		{name: "running container removed after stop", running: true, removeErr: notFound, wantRemoved: true},
 		{name: "stopped container gone before remove", removeErr: notFound, wantNotFound: true, wantRemoved: true},
 		{name: "stopped container removed", wantRemoved: true},
-		{name: "running auto-remove container", running: true, autoRemove: true},
 	}
 
 	for _, tt := range tests {
@@ -1243,7 +1689,7 @@ func TestStopAndRemoveSourceContainer_NotFound(t *testing.T) {
 			}
 
 			err := stopAndRemoveSourceContainer(newTestLogger(t), t.Context(), api,
-				stopRemoveContainer(tt.running, tt.autoRemove), time.Second, false)
+				stopRemoveContainer(tt.running), time.Second, false)
 
 			if tt.wantNotFound {
 				require.Error(t, err)
@@ -1263,7 +1709,7 @@ func TestStopSourceContainer_NotFound(t *testing.T) {
 	api := mockContainer.NewMockAPIClient(t)
 	expectStop(api, testContainerID, 1, fmt.Errorf("no such container: %w", cerrdefs.ErrNotFound))
 
-	err := stopSourceContainer(newTestLogger(t), t.Context(), api, stopRemoveContainer(true, false), time.Second)
+	err := stopSourceContainer(newTestLogger(t), t.Context(), api, stopRemoveContainer(true), time.Second)
 	require.Error(t, err)
 	assert.True(t, cerrdefs.IsNotFound(err), "error: %v", err)
 }

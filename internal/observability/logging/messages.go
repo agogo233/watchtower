@@ -69,15 +69,24 @@ const (
 	// ContainerUpdateFailed is logged when a container's stop, recreation or
 	// pre-update command fails while it is being updated.
 	ContainerUpdateFailed = "Could not update container"
-	// ContainerRebindFailed is logged when a container that joins the network
-	// namespace of a recreated container cannot be recreated to join the new
-	// one.
-	ContainerRebindFailed = "Could not reconnect container to the network of a recreated container"
+	// ContainerRebindFailed reports a container that Watchtower can't recreate
+	// against a recreated container whose network it joins or that it has a
+	// legacy link to.
+	ContainerRebindFailed = "Could not reconnect container to a recreated container"
 	// ComposeContainerUninspected is logged when a container that a Compose
 	// apply created cannot be inspected to check whether it joins the network
 	// namespace of a container that is recreated.
 	ComposeContainerUninspected = "Could not inspect a container Compose created. " +
 		"It may lose its network if it joins a recreated container"
+	// ReplacedNameRestored is logged when a container that an interrupted
+	// update left under its temporary name takes its own name back.
+	ReplacedNameRestored = "Restored container name after an interrupted update"
+	// ReplacedNameNotRestored is logged when a container that an interrupted
+	// update left under its temporary name cannot take its own name back.
+	ReplacedNameNotRestored = "Could not restore container name after an interrupted update"
+	// RestoredContainerNotStarted reports a container that an interrupted
+	// update stopped and that cannot start again.
+	RestoredContainerNotStarted = "Could not start container after an interrupted update"
 	// SelfUpdateSkippedRunOnce is logged when a run-once session leaves
 	// Watchtower's own container alone.
 	SelfUpdateSkippedRunOnce = "Skipping Watchtower self-update in run-once mode"
@@ -87,9 +96,18 @@ const (
 	// CircularDependency is logged when a container is skipped because it is
 	// part of a dependency cycle.
 	CircularDependency = "Skipping container update (circular dependency)"
+	// DependentNotRecreated is logged when a container is held for a dependent
+	// that is not recreated.
+	DependentNotRecreated = "Skipping container update (a container that depends on it is not recreated)"
 	// UnresolvedDependsOn is logged when a depends-on label entry names no
 	// container.
 	UnresolvedDependsOn = "Ignoring depends-on entry that names no container"
+	// InvalidScheduleLabel is logged when a container's schedule label is not
+	// a valid cron expression.
+	InvalidScheduleLabel = "Ignoring invalid schedule label"
+	// IgnoredScheduleLabel is logged when a container has a schedule label
+	// while the container-schedules configuration option is off.
+	IgnoredScheduleLabel = "Ignoring schedule label. The container-schedules option is off"
 	// ExcessInstancesRemoved is logged after Watchtower removes the other
 	// Watchtower containers in its scope.
 	ExcessInstancesRemoved = "Successfully removed all excess Watchtower containers"
@@ -135,9 +153,6 @@ const (
 	StoppingLinkedContainer = "Stopping linked container"
 	// StartedNewContainer is logged after Watchtower starts a container.
 	StartedNewContainer = "Started new container"
-	// StartedLinkedContainer is logged after Watchtower starts a container
-	// that restarts with one it updates.
-	StartedLinkedContainer = "Started linked container"
 	// EphemeralSelfUpdateStarting is logged when the short-lived orchestrator
 	// of an ephemeral self-update has started.
 	EphemeralSelfUpdateStarting = "Starting Watchtower ephemeral self-update"

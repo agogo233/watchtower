@@ -18,6 +18,7 @@ import (
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	registryConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/registry"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
@@ -203,7 +204,7 @@ func TestIsOutsideCooldown_NilLogger(t *testing.T) {
 	t.Parallel()
 
 	// The test registry serves plain HTTP.
-	client := NewClient(newImageAPI(t), nil, registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+	client := NewClient(newImageAPI(t), nil, auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
 
 	outside, err := client.isOutsideCooldown(
 		t.Context(),
@@ -243,42 +244,6 @@ func Test_isOutsideCooldown_pullOptionsFailure(t *testing.T) {
 			require.ErrorAs(t, err, &cooldownErr)
 			assert.NotEmpty(t, cooldownErr.Delay)
 			assert.Contains(t, cooldownErr.Error(), "could not get pull options for")
-		})
-	})
-}
-
-// TestPullImageCooldownGate verifies that a stale image whose creation time
-// cannot be fetched is held back with a CooldownError instead of being pulled.
-func TestPullImageCooldownGate(t *testing.T) {
-	t.Parallel()
-
-	t.Run("image is stale and cooldown age fetch fails", func(t *testing.T) {
-		t.Parallel()
-
-		t.Run("returns a CooldownError without pulling layers", func(t *testing.T) {
-			t.Parallel()
-
-			// An explicit registry host keeps local-only 404 handling from
-			// applying, so the digest failure falls through to the cooldown gate.
-			// ImagePull has no expectation, so a pull fails the test.
-			image := notFoundRegistry(t) + "/test:latest"
-			c := modelfixture.Container(
-				containerfixture.WithImageName(image),
-				containerfixture.WithRepoDigests([]string{image + "@sha256:12345"}),
-			)
-
-			// The test registry serves plain HTTP.
-			i := newTestImageClient(newImageAPI(t), newTestLogger(t), registryConfig.Registry{TLSSkip: true}, ratelimit.New())
-
-			err := i.PullImage(t.Context(), c, warnAuto, updateConfig.Policy{CooldownDelay: 1 * time.Hour})
-
-			// A failed age lookup is not a deferral. The update counts it as a
-			// failed check.
-			var cooldownErr *CooldownError
-			require.ErrorAs(t, err, &cooldownErr)
-			require.NotErrorIs(t, err, ErrImageCooldown)
-			require.Error(t, cooldownErr.Cause)
-			assert.Empty(t, cooldownErr.Remaining)
 		})
 	})
 }
@@ -347,13 +312,13 @@ func TestIsOutsideCooldown_RegistrySettings(t *testing.T) {
 	c := modelfixture.Container(containerfixture.WithImageName(createdRegistry(t, time.Now().Add(-48*time.Hour)) + "/org/app:1.0"))
 	policy := updateConfig.Policy{CooldownDelay: time.Hour}
 
-	plain := NewClient(nil, newTestLogger(t), registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+	plain := NewClient(nil, newTestLogger(t), auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
 
 	outside, err := plain.isOutsideCooldown(t.Context(), c, policy)
 	require.NoError(t, err)
 	assert.True(t, outside, "an image older than the cooldown was deferred")
 
-	secure := NewClient(nil, newTestLogger(t), registryConfig.Registry{}, ratelimit.New())
+	secure := NewClient(nil, newTestLogger(t), auth.NewSession(registryConfig.Registry{}, ratelimit.New()))
 
 	outside, err = secure.isOutsideCooldown(t.Context(), c, policy)
 	require.Error(t, err, "an HTTPS request reached the plain HTTP registry")

@@ -1,22 +1,50 @@
 package container
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	dockerContainer "github.com/moby/moby/api/types/container"
+	dockerMount "github.com/moby/moby/api/types/mount"
 
 	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
+	scheduleConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/schedule"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 	"github.com/nicholas-fedor/watchtower/internal/settings/units"
 )
+
+// KeptVolume records an anonymous volume that a recreation of a container
+// mounted by name, so a later recreation can mount it anonymously again.
+type KeptVolume struct {
+	// Destination is the volume's path in the container, as the container
+	// declared it.
+	Destination string `json:"destination"`
+	// Volume is the name of the volume.
+	Volume string `json:"volume"`
+	// Form is how the container declared the volume: [KeptAsBind],
+	// [KeptAsMount], or [KeptAsVolume].
+	Form string `json:"form"`
+	// NoCopy is the mount's own no-copy setting, for a volume mount.
+	NoCopy bool `json:"noCopy,omitempty"`
+}
+
+// volumeDeclaration is a place where the host config of a container mounts a
+// volume by name.
+type volumeDeclaration struct {
+	// destination is the cleaned path in the container.
+	destination string
+	// mount is true for a volume mount and false for a bind.
+	mount bool
+}
 
 // hookTimeoutMessages holds the log messages for reading one lifecycle hook's
 // timeout label.
@@ -33,6 +61,17 @@ type hookTimeoutMessages struct {
 // defaultHookTimeout is the lifecycle hook timeout in minutes when a hook's
 // timeout label is unset or invalid.
 const defaultHookTimeout = 1
+
+// How a container declared an anonymous volume that a recreation kept.
+const (
+	// KeptAsBind is a bind of the destination alone.
+	KeptAsBind = "bind"
+	// KeptAsMount is a volume mount without a source.
+	KeptAsMount = "mount"
+	// KeptAsVolume is a volume the container has without a bind or mount,
+	// such as one its image declares.
+	KeptAsVolume = "volume"
+)
 
 // Errors for label and scope operations.
 var (
@@ -270,23 +309,25 @@ func (c *Container) getLifecycleID(label, idType string) (int, bool) {
 	return parsedID, true
 }
 
-// LifecycleUser returns the UID and GID that lifecycle hooks run as.
+// LifecycleUser returns the user lifecycle hooks run as, in the form Docker's
+// exec takes.
 //
-// Each ID comes from its lifecycle label when the label is set to a valid ID,
-// and from its default otherwise. An invalid label logs a warning once per
-// container and label.
+// A lifecycle UID or GID label with a valid ID overrides its default, while an
+// invalid label logs a warning once per container and label. A UID or GID
+// greater than 0 then replaces that part of the container's configured user
+// while the other part stays as configured.
 //
 // Parameters:
-//   - defaultUID: UID used when the UID label is unset or invalid.
-//   - defaultGID: GID used when the GID label is unset or invalid.
+//   - defaultUID: UID used when the UID label is unset or invalid. A UID of 0
+//     keeps the configured one.
+//   - defaultGID: GID used when the GID label is unset or invalid. A GID of 0
+//     keeps the configured one.
 //
 // Returns:
-//   - uid: UID the hooks run as.
-//   - gid: GID the hooks run as.
-//
-//nolint:nonamedreturns // Same-type returns need names.
-func (c *Container) LifecycleUser(defaultUID, defaultGID int) (uid, gid int) {
-	uid, gid = defaultUID, defaultGID
+//   - string: The exec user, such as "1000:1000". It is empty when neither ID
+//     is greater than 0, so the hooks run as the configured user.
+func (c *Container) LifecycleUser(defaultUID, defaultGID int) string {
+	uid, gid := defaultUID, defaultGID
 
 	if labelUID, ok := c.getLifecycleID(labels.LifecycleUID, "UID"); ok {
 		uid = labelUID
@@ -296,7 +337,32 @@ func (c *Container) LifecycleUser(defaultUID, defaultGID int) (uid, gid int) {
 		gid = labelGID
 	}
 
-	return uid, gid
+	if uid <= 0 && gid <= 0 {
+		return ""
+	}
+
+	// A GID alone keeps the configured user, since Docker runs an exec whose
+	// user part is empty as root.
+	var configured string
+	if info := c.ContainerInfo(); info != nil && info.Config != nil {
+		configured = info.Config.User
+	}
+
+	user, group, _ := strings.Cut(configured, ":")
+
+	if uid > 0 {
+		user = strconv.Itoa(uid)
+	}
+
+	if gid > 0 {
+		group = strconv.Itoa(gid)
+	}
+
+	if group == "" {
+		return user
+	}
+
+	return user + ":" + group
 }
 
 // Enabled checks if Watchtower should manage the container.
@@ -368,6 +434,21 @@ func (c *Container) IsMonitorOnly(policy updateConfig.Policy) bool {
 	return c.getContainerOrGlobalBool(policy.MonitorOnly, labels.MonitorOnly, policy.LabelPrecedence)
 }
 
+// IsCleanupEnabled reports whether an update of the container removes the
+// image it ran before.
+//
+// The cleanup label and the cleanup configuration option decide it together,
+// with label precedence applied.
+//
+// Parameters:
+//   - policy: Update policy.
+//
+// Returns:
+//   - bool: True when the old image is removed.
+func (c *Container) IsCleanupEnabled(policy updateConfig.Policy) bool {
+	return c.getContainerOrGlobalBool(policy.Cleanup, labels.Cleanup, policy.LabelPrecedence)
+}
+
 // IsNoPull determines if image pulls should be skipped.
 //
 // It uses Policy.NoPull and label precedence.
@@ -379,6 +460,48 @@ func (c *Container) IsMonitorOnly(policy updateConfig.Policy) bool {
 //   - bool: True if no-pull, false otherwise.
 func (c *Container) IsNoPull(policy updateConfig.Policy) bool {
 	return c.getContainerOrGlobalBool(policy.NoPull, labels.NoPull, policy.LabelPrecedence)
+}
+
+// AllowsUpdateOnStart reports whether Watchtower may update the container
+// when it first starts.
+//
+// It may unless the container's update-on-container-start label is false. An
+// invalid label value counts as unset.
+//
+// Returns:
+//   - bool: False when the label opts the container out.
+func (c *Container) AllowsUpdateOnStart() bool {
+	// The label decides alone, since it can only opt a container out.
+	return c.getContainerOrGlobalBool(true, labels.UpdateOnContainerStart, true)
+}
+
+// Schedule returns the cron expression of the container's schedule label.
+//
+// An invalid expression counts as unset. The first read of one warns, while
+// later reads log it at debug.
+//
+// Returns:
+//   - string: The expression without the spaces and quotes around it. Empty
+//     when the label is unset, empty, or invalid.
+func (c *Container) Schedule() string {
+	value := scheduleConfig.Normalize(c.getLabelValueOrEmpty(labels.Schedule))
+	if value == "" {
+		return ""
+	}
+
+	_, err := scheduleConfig.Parse(value)
+	if err != nil {
+		c.Logger().WithLevel(invalidLabels.Level(string(c.ID()), labels.Schedule)).
+			Err(err).
+			Str("container", c.Name()).
+			Str("label", labels.Schedule).
+			Str("value", value).
+			Msg(logging.InvalidScheduleLabel)
+
+		return ""
+	}
+
+	return value
 }
 
 // IsChangelogEnabled reports whether the changelog notification line and the
@@ -531,6 +654,83 @@ func (c *Container) SuccessorChain() string {
 	}
 
 	return chain + "," + string(c.ID())
+}
+
+// KeptVolumes returns the anonymous volumes that recreations of the container
+// mounted by name.
+//
+// It leaves out a recorded volume that the container does not mount by that
+// name at that destination. It also leaves out a volume that the host config
+// of the container names somewhere else or in another form, since a
+// recreation that does not keep the volume would still mount it there by
+// name. A record the image supplies counts as empty, since only a recreation
+// writes one. An unreadable kept-volumes label also counts as empty, and the
+// method logs it at debug level.
+//
+// Returns:
+//   - []KeptVolume: The volumes the kept-volumes label records, empty when it
+//     records none.
+func (c *Container) KeptVolumes() []KeptVolume {
+	value := c.getLabelValueOrEmpty(labels.KeptVolumes)
+	if value == "" {
+		return nil
+	}
+
+	// No recreation writes a record equal to the image's, since a create
+	// config leaves out the labels the image supplies.
+	if c.imageInfo != nil && c.imageInfo.Config != nil && c.imageInfo.Config.Labels[labels.KeptVolumes] == value {
+		return nil
+	}
+
+	var record []KeptVolume
+
+	err := json.Unmarshal([]byte(value), &record)
+	if err != nil {
+		c.Logger().Debug().
+			Err(err).
+			Str("container", c.Name()).
+			Str("label", labels.KeptVolumes).
+			Msg("Ignoring unreadable record of kept volumes")
+
+		return nil
+	}
+
+	info := c.ContainerInfo()
+	if info == nil || info.HostConfig == nil {
+		return nil
+	}
+
+	// Trust only a recorded volume that the container mounts by that name at
+	// that destination, since anyone who creates the container can set the
+	// label.
+	mounted := make(map[[2]string]bool)
+
+	for _, point := range info.Mounts {
+		if point.Type == dockerMount.TypeVolume && point.Name != "" {
+			mounted[[2]string{point.Name, path.Clean(point.Destination)}] = true
+		}
+	}
+
+	declared := make(map[string][]volumeDeclaration)
+
+	for _, bind := range info.HostConfig.Binds {
+		if parsed, ok := ParseBind(bind); ok {
+			declared[parsed.Source] = append(declared[parsed.Source],
+				volumeDeclaration{destination: path.Clean(parsed.Destination), mount: false})
+		}
+	}
+
+	for _, declaredMount := range info.HostConfig.Mounts {
+		if declaredMount.Type == dockerMount.TypeVolume && declaredMount.Source != "" {
+			declared[declaredMount.Source] = append(declared[declaredMount.Source],
+				volumeDeclaration{destination: path.Clean(declaredMount.Target), mount: true})
+		}
+	}
+
+	return slices.DeleteFunc(record, func(volume KeptVolume) bool {
+		return !mounted[[2]string{volume.Volume, path.Clean(volume.Destination)}] ||
+			!releasedOnRestore(volume, declared[volume.Volume])
+	})
 }
 
 // IsWatchtower identifies if this is the Watchtower container.
@@ -687,6 +887,41 @@ func containsWatchtowerLabel(containerLabels map[string]string) bool {
 	val, ok := containerLabels[labels.Watchtower]
 
 	return ok && val == "true"
+}
+
+// releasedOnRestore reports whether a recreation that does not keep a volume
+// mounts it anonymously everywhere the container names it.
+//
+// That recreation rewrites the binds at the recorded destination for a bind or
+// a volume, and the volume mounts there for a mount.
+//
+// Parameters:
+//   - volume: The recorded volume.
+//   - declarations: Every place the container's host config names the volume.
+//
+// Returns:
+//   - bool: True when every declaration is one the recreation rewrites.
+func releasedOnRestore(volume KeptVolume, declarations []volumeDeclaration) bool {
+	var mount bool
+
+	switch volume.Form {
+	case KeptAsBind, KeptAsVolume:
+		mount = false
+	case KeptAsMount:
+		mount = true
+	default:
+		return false
+	}
+
+	destination := path.Clean(volume.Destination)
+
+	for _, declaration := range declarations {
+		if declaration.destination != destination || declaration.mount != mount {
+			return false
+		}
+	}
+
+	return len(declarations) > 0
 }
 
 // parseHookTimeout parses a lifecycle hook timeout label value in minutes.

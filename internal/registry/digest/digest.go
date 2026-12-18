@@ -57,29 +57,28 @@ type manifestBody struct {
 // digestLookup holds what one digest lookup shares across the registry
 // endpoints it tries.
 type digestLookup struct {
+	// client sends the token and manifest requests.
+	client auth.Client
 	// log is the process logger.
 	log *zerolog.Logger
 	// c is the container whose image digest is looked up.
 	c *container.Container
-	// client sends the token and manifest requests.
-	client auth.Client
-	// limiter paces registry requests.
-	limiter *ratelimit.Limiter
+	// session is the scan's registry session, whose settings and limiter serve
+	// the lookup's requests.
+	session *auth.Session
 	// fields name the container and its image in debug logs.
 	fields map[string]any
 	// registryAuth is the transformed registry credential, or empty.
 	registryAuth string
+	// tag replaces the image's own tag in the manifest request when set.
+	tag string
+	// limitKey is the rate limiter key the lookup holds.
+	limitKey string
+	// original holds the scheme and host of the canonical manifest URL.
+	original url.URL
 	// endpoints are the registry endpoints in the order requests are sent to
 	// them, with the outcome of the requests sent to each.
 	endpoints []endpointState
-	// tag replaces the image's own tag in the manifest request when set.
-	tag string
-	// originalHost is the image registry's host.
-	originalHost string
-	// limitKey is the rate limiter key the lookup holds.
-	limitKey string
-	// settings are the registry request settings.
-	settings registryConfig.Registry
 }
 
 // endpointState records the outcome of a digest lookup's requests to one
@@ -123,11 +122,17 @@ type manifestReply struct {
 
 // Errors for digest retrieval operations.
 var (
+	// ErrLocalOnlyImage indicates that the registry has no digest for the
+	// image, since it is a local build.
+	ErrLocalOnlyImage = errors.New("image is local-only")
+	// ErrAccessDenied indicates that the registry denied access to an image
+	// that a repo digest shows the same repository served before.
+	ErrAccessDenied = errors.New("registry denied access to the image")
 	// errMissingImageInfo indicates the container lacks image metadata, preventing digest operations.
 	errMissingImageInfo = errors.New("container image info missing")
 	// errInvalidRegistryResponse indicates the registry's HEAD response lacks a digest or is malformed.
 	errInvalidRegistryResponse = errors.New("registry responded with invalid HEAD request")
-	// errManifestNotFound indicates the registry returned 404 for a HEAD manifest request.
+	// errManifestNotFound indicates the registry returned 404 for a manifest request.
 	errManifestNotFound = errors.New("manifest not found")
 	// errHeadFallback indicates a HEAD manifest response contained no digest, so
 	// the manifest should be requested with GET.
@@ -139,6 +144,10 @@ var (
 	// repository. It responded to the manifest request with a 401 whose
 	// challenge reports insufficient_scope.
 	errRepositoryDenied = errors.New("registry denied access to the repository")
+	// errManifestDenied indicates the registry answered a manifest request with
+	// 401 or 403, such as for rejected credentials. A refusal of the
+	// repository wraps it too.
+	errManifestDenied = errors.New("registry denied the manifest request")
 	// errFailedGetToken indicates a failure to obtain an authentication token from the registry.
 	errFailedGetToken = errors.New("failed to get token")
 	// errFailedBuildManifestURL indicates a failure to construct the manifest URL for the registry.
@@ -241,50 +250,12 @@ func NormalizeDigest(log *zerolog.Logger, digest string) string {
 	return digest
 }
 
-// CompareDigest checks whether a container's current image digest matches the
-// latest from its registry.
-//
-// It is a convenience wrapper around CompareDigestWithRemote that discards the
-// remote digest.
-//
-// Parameters:
-//   - ctx: Context for request lifecycle control.
-//   - c: Container whose digest is being compared.
-//   - registryAuth: Base64-encoded auth string.
-//   - settings: Registry request settings.
-//   - limiter: Rate limiter shared by registry requests. Must not be nil.
-//   - endpoints: Optional list of registry mirror host overrides to try before the canonical host.
-//
-// Returns:
-//   - bool: True if digests match (image is up-to-date), false otherwise.
-//   - error: Non-nil if operation fails, nil on success.
-func CompareDigest(
-	log *zerolog.Logger,
-	ctx context.Context,
-	c *container.Container,
-	registryAuth string,
-	settings registryConfig.Registry,
-	limiter *ratelimit.Limiter,
-	endpoints ...string,
-) (bool, error) {
-	match, _, err := CompareDigestWithRemote(log,
-		ctx,
-		c,
-		registryAuth,
-		settings,
-		limiter,
-		endpoints...,
-	)
-
-	return match, err
-}
-
 // isRefusedLocalImage reports whether the digest fetch failed because the
 // registry refused the repository and the container's image looks local-only.
 //
 // An image looks local-only when its repository name is a single component
-// with no registry or namespace, such as atlas-badgerdb. None of its
-// RepoDigests may name a registry host such as ghcr.io. It judges the image
+// with no registry or namespace, such as atlas-badgerdb, and it has repo
+// digests that name no registry host such as ghcr.io. It judges the image
 // name the probe requested, which a Zodiac label sets when the container runs
 // from an image ID.
 //
@@ -306,7 +277,9 @@ func isRefusedLocalImage(c *container.Container, err error) bool {
 		return false
 	}
 
-	if !c.HasImageInfo() {
+	// A refusal of an image without repo digests is not cached, so a
+	// repository published later is found on the next check.
+	if !c.HasImageInfo() || len(c.ImageInfo().RepoDigests) == 0 {
 		return false
 	}
 
@@ -328,6 +301,43 @@ func isRefusedLocalImage(c *container.Container, err error) bool {
 	return true
 }
 
+// DigestForRepository returns the digest that the repo digests record for the
+// image's repository, or an empty string when they record none.
+//
+// It compares canonical repository names, so nginx matches
+// docker.io/library/nginx. It ignores any tag or digest on the image name.
+//
+// Parameters:
+//   - repoDigests: Repo digests, each in the form "name@sha256:...".
+//   - imageName: Image reference whose repository to look for.
+//
+// Returns:
+//   - string: The matching digest, such as "sha256:abc...", or empty.
+func DigestForRepository(repoDigests []string, imageName string) string {
+	namePart, _, _ := strings.Cut(imageName, "@")
+
+	ref, err := reference.ParseNormalizedNamed(namePart)
+	if err != nil {
+		return ""
+	}
+
+	repository := reference.TrimNamed(ref).Name()
+
+	for _, repoDigest := range repoDigests {
+		digestName, digest, found := strings.Cut(repoDigest, "@")
+		if !found || digest == "" {
+			continue
+		}
+
+		digestRef, err := reference.ParseNormalizedNamed(digestName)
+		if err == nil && reference.TrimNamed(digestRef).Name() == repository {
+			return digest
+		}
+	}
+
+	return ""
+}
+
 // repoPartHasRegistryHost reports whether a RepoDigest repository path starts
 // with a registry host.
 //
@@ -346,11 +356,6 @@ func repoPartHasRegistryHost(repoPart string) bool {
 // CompareDigestWithRemote checks whether a container's current image digest matches
 // the latest from its registry and returns the remote digest used for comparison.
 //
-// It first inspects the image to check if it's locally built (empty RepoDigests).
-// For local images, digest comparison against a remote registry is not possible,
-// so it returns true to indicate the image should not be updated. This avoids
-// unnecessary HTTP requests and confusing error messages for locally built images.
-//
 // When endpoints are provided (registry mirror hosts), each is tried in order.
 // An empty string in the endpoints list means use the canonical registry host.
 //
@@ -358,20 +363,20 @@ func repoPartHasRegistryHost(repoPart string) bool {
 //   - ctx: Context for request lifecycle control.
 //   - c: Container whose digest is being compared.
 //   - registryAuth: Base64-encoded auth string.
-//   - settings: Registry request settings.
-//   - limiter: Rate limiter shared by registry requests. Must not be nil.
+//   - session: The scan's registry session. Must not be nil.
 //   - endpoints: Optional list of registry mirror host overrides to try before the canonical host.
 //
 // Returns:
 //   - bool: True if digests match (image is up-to-date), false otherwise.
 //   - string: Remote registry digest in "sha256:..." form (empty when unavailable).
-//   - error: Non-nil if operation fails, nil on success.
+//   - error: [ErrLocalOnlyImage] when the image looks local-only or
+//     [ErrAccessDenied] when the registry denies access to an image it served
+//     before. Any other failed comparison returns another error.
 func CompareDigestWithRemote(log *zerolog.Logger,
 	ctx context.Context,
 	c *container.Container,
 	registryAuth string,
-	settings registryConfig.Registry,
-	limiter *ratelimit.Limiter,
+	session *auth.Session,
 	endpoints ...string,
 ) (bool, string, error) {
 	fields := map[string]any{
@@ -388,24 +393,6 @@ func CompareDigestWithRemote(log *zerolog.Logger,
 		return false, "", errMissingImageInfo
 	}
 
-	// Check if the container's image has no RepoDigests, which indicates a locally
-	// built image that has never been pushed or pulled. For such images, there is
-	// no remote digest to compare against, so we treat them as up-to-date to avoid
-	// unnecessary registry requests and confusing error messages.
-	//
-	// We check container.ImageInfo().RepoDigests rather than inspecting via the
-	// Docker daemon because:
-	// 1. The container was already populated with image info during initialization
-	// 2. For locally built images, RepoDigests are either empty or registry-less
-	// 3. This avoids an extra Docker daemon call
-	if len(c.ImageInfo().RepoDigests) == 0 {
-		log.Debug().
-			Fields(fields).
-			Msg("Image with no registry reference detected (empty RepoDigests) - skipping digest comparison")
-
-		return true, "", nil
-	}
-
 	// Skip registry probes for images previously confirmed local-only (same name+ID).
 	// This prevents repeated Docker Hub refusals that can rate-limit concurrent
 	// checks for other containers in the same update session.
@@ -414,10 +401,10 @@ func CompareDigestWithRemote(log *zerolog.Logger,
 			Fields(fields).
 			Msg("Cached local-only image - skipping digest comparison")
 
-		return true, "", nil
+		return false, "", ErrLocalOnlyImage
 	}
 
-	lookup, release, err := newDigestLookup(log, ctx, c, registryAuth, settings, limiter, "", endpoints)
+	lookup, release, err := newDigestLookup(log, ctx, c, registryAuth, session, "", endpoints)
 	if err != nil {
 		return false, "", err
 	}
@@ -438,15 +425,43 @@ func CompareDigestWithRemote(log *zerolog.Logger,
 	}
 
 	if err != nil {
-		// A refused local-only image is up to date. Return no error so callers
-		// skip the pull without logging a warning.
+		// A refused local-only image has no registry digest, so callers check
+		// the local image only.
 		if isRefusedLocalImage(c, err) {
 			rememberLocalOnlyImage(c)
 			log.Debug().
 				Fields(fields).
 				Msg("Registry refused the repository - treating as local image")
 
-			return true, "", nil
+			return false, "", ErrLocalOnlyImage
+		}
+
+		// A repo digest for the image's repository shows that the registry
+		// served the image under this name.
+		servedBefore := DigestForRepository(c.ImageInfo().RepoDigests, c.ImageName()) != ""
+		denied := errors.Is(err, errManifestDenied) || errors.Is(err, auth.ErrTokenDenied)
+
+		// A denial means a missing image only without credentials, since GHCR
+		// also denies a wrong password. The result is not cached, so a tag
+		// published later is found on the next check.
+		notServed := errors.Is(err, errManifestNotFound) || errors.Is(err, errRepositoryDenied) ||
+			(registryAuth == "" && (denied || errors.Is(err, auth.ErrNoCredentials)))
+		if !servedBefore && notServed {
+			log.Debug().
+				Err(err).
+				Fields(fields).
+				Msg("Registry does not serve the image - treating as local image")
+
+			return false, "", ErrLocalOnlyImage
+		}
+
+		// A denial of an image the registry served before points to the
+		// credentials. A repo digest for the image's repository shows that the
+		// registry served it. On the containerd image store every tag has a
+		// repo digest, which makes a local retag under the registry's name
+		// count as served too.
+		if servedBefore && denied {
+			return false, "", fmt.Errorf("%w: %w", ErrAccessDenied, err)
 		}
 
 		return false, "", err
@@ -503,8 +518,7 @@ func formatDigest(digest string) string {
 //   - c: Container whose image supplies the repository and registry host.
 //   - authToken: A base64-encoded authentication string for registry access.
 //   - tag: Exact tag to fetch the digest for.
-//   - settings: Registry request settings.
-//   - limiter: Rate limiter shared by registry requests. Must not be nil.
+//   - session: The scan's registry session. Must not be nil.
 //   - endpoints: Optional list of registry mirror host overrides to try before the canonical host.
 //
 // Returns:
@@ -518,17 +532,15 @@ func FetchDigestForTag(
 	c *container.Container,
 	authToken string,
 	tag string,
-	settings registryConfig.Registry,
-	limiter *ratelimit.Limiter,
+	session *auth.Session,
 	endpoints ...string,
 ) (string, error) {
-	// An image without repo digests was built locally, so the registry has no
-	// tags for it.
-	if c.HasImageInfo() && len(c.ImageInfo().RepoDigests) == 0 {
+	// The registry has no tags for an image the daemon built and never pushed.
+	if container.IsLocalBuild(c.ImageInfo()) {
 		return "", fmt.Errorf("%w: no digest for tag %s", errInvalidRegistryResponse, tag)
 	}
 
-	lookup, release, err := newDigestLookup(log, ctx, c, authToken, settings, limiter, tag, endpoints)
+	lookup, release, err := newDigestLookup(log, ctx, c, authToken, session, tag, endpoints)
 	if err != nil {
 		return "", err
 	}
@@ -551,32 +563,6 @@ func FetchDigestForTag(
 	}
 }
 
-// buildManifestURL constructs and validates a manifest URL for a container.
-//
-// The URL names the image's tag. A digest-only reference names its digest
-// instead. Its host is the image registry's host unless hostOverride is a bare
-// host or an endpoint URL such as "https://mirror.example.com". An endpoint
-// URL's scheme takes precedence over the registry settings.
-//
-// Parameters:
-//   - c: Container whose manifest URL is being built.
-//   - settings: Registry request settings.
-//   - hostOverride: Optional host or endpoint URL to use instead of the canonical host.
-//     An empty string uses the canonical host.
-//
-// Returns:
-//   - string: The final manifest URL.
-//   - string: The image registry's host, before hostOverride applies.
-//   - *url.URL: The parsed URL object.
-//   - error: Non-nil if construction or validation fails.
-func buildManifestURL(log *zerolog.Logger,
-	c *container.Container,
-	settings registryConfig.Registry,
-	hostOverride string,
-) (string, string, *url.URL, error) {
-	return buildManifestURLForImage(log, c.ImageName(), c.Name(), settings, hostOverride)
-}
-
 // buildManifestURLForTag constructs a manifest URL for a specific tag of an
 // image, leaving the repository and registry host unchanged.
 //
@@ -594,7 +580,6 @@ func buildManifestURL(log *zerolog.Logger,
 //
 // Returns:
 //   - string: The final manifest URL.
-//   - string: The image registry's host, before hostOverride applies.
 //   - *url.URL: The parsed URL object.
 //   - error: Non-nil if construction or validation fails.
 func buildManifestURLForTag(log *zerolog.Logger,
@@ -602,7 +587,7 @@ func buildManifestURLForTag(log *zerolog.Logger,
 	settings registryConfig.Registry,
 	hostOverride string,
 	tag string,
-) (string, string, *url.URL, error) {
+) (string, *url.URL, error) {
 	imageName, err := imageNameForTag(c.ImageName(), tag)
 	if err != nil {
 		log.Debug().
@@ -611,7 +596,7 @@ func buildManifestURLForTag(log *zerolog.Logger,
 			Str("tag", tag).
 			Msg("Failed to resolve image name for tag")
 
-		return "", "", nil, fmt.Errorf("%w: %w", errFailedBuildManifestURL, err)
+		return "", nil, fmt.Errorf("%w: %w", errFailedBuildManifestURL, err)
 	}
 
 	return buildManifestURLForImage(log, imageName, c.Name(), settings, hostOverride)
@@ -650,16 +635,22 @@ func imageNameForTag(imageName, tag string) (string, error) {
 // buildManifestURLForImage constructs and validates a manifest URL for an image
 // reference.
 //
+// The URL's manifest reference is the image reference's digest when it has one
+// and its tag otherwise, so repo:tag@sha256:<digest> uses the digest. Its host
+// is the image registry's host unless the host override is a bare host or an
+// endpoint URL, such as https://mirror.example.com. An endpoint URL's scheme
+// takes precedence over the registry settings.
+//
 // Parameters:
 //   - log: Logger.
 //   - imageName: Image reference supplying the registry host and repository.
 //   - containerName: Container name used only for log context.
 //   - settings: Registry request settings.
 //   - hostOverride: Optional host or endpoint URL to use instead of the canonical host.
+//     An empty string uses the canonical host.
 //
 // Returns:
 //   - string: The final manifest URL.
-//   - string: The image registry's host, before hostOverride applies.
 //   - *url.URL: The parsed URL object.
 //   - error: Non-nil if construction or validation fails.
 func buildManifestURLForImage(log *zerolog.Logger,
@@ -667,7 +658,7 @@ func buildManifestURLForImage(log *zerolog.Logger,
 	containerName string,
 	settings registryConfig.Registry,
 	hostOverride string,
-) (string, string, *url.URL, error) {
+) (string, *url.URL, error) {
 	fields := map[string]any{
 		"container": containerName,
 		"image":     imageName,
@@ -684,26 +675,24 @@ func buildManifestURLForImage(log *zerolog.Logger,
 			Fields(fields).
 			Msg("Failed to build manifest URL")
 
-		return "", "", nil, fmt.Errorf("%w: %w", errFailedBuildManifestURL, err)
+		return "", nil, fmt.Errorf("%w: %w", errFailedBuildManifestURL, err)
 	}
 
 	parsedURL, parseErr := url.Parse(manifestURLStr)
 	if parseErr != nil {
-		return "", "", nil, fmt.Errorf(
+		return "", nil, fmt.Errorf(
 			"%w: failed to parse manifest URL: %w",
 			errFailedBuildManifestURL,
 			parseErr,
 		)
 	}
 
-	originalHost := parsedURL.Host
-
 	if hostOverride != "" {
 		// Resolve the override as the challenge request does, so a mirror given
 		// as a URL or as a bare host reaches the same host for both requests.
 		host, scheme, err := auth.ResolveEndpoint(hostOverride, parsedURL.Host, parsedURL.Scheme)
 		if err != nil {
-			return "", "", nil, fmt.Errorf("%w: %w", errFailedBuildManifestURL, err)
+			return "", nil, fmt.Errorf("%w: %w", errFailedBuildManifestURL, err)
 		}
 
 		parsedURL.Host = host
@@ -711,7 +700,7 @@ func buildManifestURLForImage(log *zerolog.Logger,
 		manifestURLStr = parsedURL.String()
 	}
 
-	return manifestURLStr, originalHost, parsedURL, nil
+	return manifestURLStr, parsedURL, nil
 }
 
 // newDigestLookup returns a digest lookup for the registry endpoints.
@@ -728,11 +717,9 @@ func buildManifestURLForImage(log *zerolog.Logger,
 // Parameters:
 //   - log: Logger.
 //   - ctx: Context for the rate-limit hold.
-//   - c: Container whose digest is looked up. Callers skip a locally built
-//     image, which has no repo digests for the registry to match.
+//   - c: Container whose digest is looked up.
 //   - registryAuth: Base64-encoded auth string.
-//   - settings: Registry request settings.
-//   - limiter: Rate limiter shared by registry requests.
+//   - session: The scan's registry session.
 //   - tag: Optional tag override for the manifest specifier.
 //   - endpoints: Registry mirror host overrides to try before the canonical
 //     host. Empty means the canonical host alone.
@@ -746,8 +733,7 @@ func newDigestLookup(log *zerolog.Logger,
 	ctx context.Context,
 	c *container.Container,
 	registryAuth string,
-	settings registryConfig.Registry,
-	limiter *ratelimit.Limiter,
+	session *auth.Session,
 	tag string,
 	endpoints []string,
 ) (*digestLookup, func(), error) {
@@ -759,25 +745,27 @@ func newDigestLookup(log *zerolog.Logger,
 	// Transform the provided auth string into a usable format for registry authentication.
 	registryAuth = auth.TransformAuth(log, registryAuth)
 
-	manifestURL, originalHost, _, err := buildManifestURL(log, c, settings, "")
+	manifestURL, parsedURL, err := buildManifestURLForImage(log, c.ImageName(), c.Name(), session.Settings, "")
 	if err != nil {
 		log.Debug().
 			Err(err).
 			Fields(fields).
 			Msg("Failed to build manifest URL")
 
-		return nil, nil, fmt.Errorf("failed to build manifest URL: %w", err)
+		return nil, nil, err
 	}
+
+	original := url.URL{Scheme: parsedURL.Scheme, Host: parsedURL.Host}
 
 	log.Debug().
 		Fields(fields).
-		Str("original_host", originalHost).
+		Str("original_host", original.Host).
 		Str("manifest_url", manifestURL).
 		Msg("Built manifest URL for container")
 
-	limitKey, release, err := limiter.HoldAnonymous(ctx, originalHost, registryAuth != "")
+	limitKey, release, err := session.Limiter.HoldAnonymous(ctx, original.Host, registryAuth != "")
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", errFailedGetToken, err)
+		return nil, nil, err //nolint:wrapcheck // The hold's error already names the canceled serial wait.
 	}
 
 	// If no endpoints specified, use a single empty endpoint (canonical host).
@@ -799,15 +787,14 @@ func newDigestLookup(log *zerolog.Logger,
 	return &digestLookup{
 		log:          log,
 		c:            c,
-		client:       auth.NewAuthClient(log, settings),
-		limiter:      limiter,
+		client:       auth.NewAuthClient(log, session.Settings),
+		session:      session,
 		fields:       fields,
 		registryAuth: registryAuth,
 		endpoints:    states,
 		tag:          tag,
-		originalHost: originalHost,
+		original:     original,
 		limitKey:     limitKey,
-		settings:     settings,
 	}, release, nil
 }
 
@@ -945,8 +932,9 @@ func (dl *digestLookup) requestDigest(ctx context.Context, state *endpointState,
 
 // resolve returns the target of one endpoint's next manifest request.
 //
-// The request goes to the host the endpoint's challenge redirected to. Without
-// such a redirect it goes to the endpoint.
+// The request goes to the redirect origin of the endpoint's challenge request.
+// Without a redirect origin it goes to the endpoint, as it does when a mirror
+// redirects its challenge request to the image registry.
 //
 // Parameters:
 //   - ctx: Context for request lifecycle control.
@@ -956,13 +944,13 @@ func (dl *digestLookup) requestDigest(ctx context.Context, state *endpointState,
 //   - *manifestTarget: The manifest URL, token and redirect flag.
 //   - error: Non-nil if the token request or the manifest URL fails.
 func (dl *digestLookup) resolve(ctx context.Context, state *endpointState) (*manifestTarget, error) {
-	result, err := dl.limiter.DoValue(ctx, dl.log, dl.limitKey, func() (auth.TokenResult, error) {
+	result, err := dl.session.Limiter.DoValue(ctx, dl.log, dl.limitKey, func() (auth.TokenResult, error) {
 		return auth.GetToken(dl.log,
 			ctx,
 			dl.c,
 			dl.registryAuth,
 			dl.client,
-			dl.settings,
+			dl.session.Settings,
 			state.endpoint,
 		)
 	})
@@ -985,26 +973,22 @@ func (dl *digestLookup) resolve(ctx context.Context, state *endpointState) (*man
 		dl.log.Debug().
 			Fields(dl.fields).
 			Fields(state.fields).
-			Bool("redirected", result.Redirected).
-			Str("redirect_host", result.RedirectHost).
-			Msg("Received token and redirect flag from GetToken")
+			Msg("Received token from GetToken")
 	}
 
-	// Decide which host to use for this endpoint's manifest requests.
-	// Priority:
-	// 1. The host the registry's challenge redirected to
-	// 2. Current mirror endpoint (when using registry mirrors)
-	// 3. Canonical host (empty string)
-	hostForManifest := challengeRedirectHost(result, dl.originalHost)
-	if hostForManifest == "" && state.endpoint != "" {
-		// Use the current registry mirror endpoint for the manifest request.
-		hostForManifest = state.endpoint
+	// The manifest request goes to the challenge's redirect origin, unless that
+	// is the registry's own host. A mirror that redirects its challenge request
+	// to the registry keeps the manifest request, since the lookup tries the
+	// registry as its own endpoint.
+	manifestEndpoint := state.endpoint
+	if result.RedirectOrigin != nil && !strings.EqualFold(result.RedirectOrigin.Host, dl.original.Host) {
+		manifestEndpoint = result.RedirectOrigin.String()
 	}
 
-	manifestURL, _, parsedURL, err := buildManifestURLForTag(dl.log,
+	manifestURL, parsedURL, err := buildManifestURLForTag(dl.log,
 		dl.c,
-		dl.settings,
-		hostForManifest,
+		dl.session.Settings,
+		manifestEndpoint,
 		dl.tag,
 	)
 	if err != nil {
@@ -1024,7 +1008,7 @@ func (dl *digestLookup) resolve(ctx context.Context, state *endpointState) (*man
 		parsedURL:  parsedURL,
 		url:        manifestURL,
 		token:      result.Token,
-		redirected: result.Redirected && state.endpoint == "",
+		redirected: result.RedirectOrigin != nil && state.endpoint == "",
 	}, nil
 }
 
@@ -1058,7 +1042,7 @@ func (dl *digestLookup) requestManifest(
 
 	var reply manifestReply
 
-	err := dl.limiter.Do(ctx, dl.log, dl.limitKey, func() error {
+	err := dl.session.Limiter.Do(ctx, dl.log, dl.limitKey, func() error {
 		var sendErr error
 
 		reply, sendErr = dl.sendManifest(ctx, method, target)
@@ -1138,7 +1122,7 @@ func (dl *digestLookup) requestManifest(
 func (dl *digestLookup) retryManifest(ctx context.Context, method string, retry *manifestTarget) (string, error) {
 	var digest string
 
-	err := dl.limiter.Do(ctx, dl.log, dl.limitKey, func() error {
+	err := dl.session.Limiter.Do(ctx, dl.log, dl.limitKey, func() error {
 		reply, sendErr := dl.sendManifest(ctx, method, retry)
 		if sendErr != nil {
 			return sendErr
@@ -1188,7 +1172,7 @@ func (dl *digestLookup) sendManifest(ctx context.Context, method string, target 
 	return handleManifestResponse(dl.log,
 		resp,
 		method,
-		dl.originalHost,
+		dl.original,
 		target.redirected,
 		target.parsedURL,
 	)
@@ -1202,7 +1186,7 @@ func (dl *digestLookup) sendManifest(ctx context.Context, method string, target 
 // Parameters:
 //   - resp: The HTTP response from the manifest request.
 //   - method: The HTTP method used ("HEAD" or "GET").
-//   - originalHost: The image registry's host.
+//   - original: The scheme and host of the canonical manifest URL.
 //   - redirected: Whether the canonical registry's challenge redirected the request to
 //     another host.
 //   - parsedURL: Parsed URL of the request, whose host is the host it went to.
@@ -1213,7 +1197,8 @@ func (dl *digestLookup) sendManifest(ctx context.Context, method string, target 
 //   - error: Non-nil if processing or extraction fails, nil on success.
 func handleManifestResponse(log *zerolog.Logger,
 	resp *http.Response,
-	method, originalHost string,
+	method string,
+	original url.URL,
 	redirected bool,
 	parsedURL *url.URL,
 ) (manifestReply, error) {
@@ -1223,7 +1208,7 @@ func handleManifestResponse(log *zerolog.Logger,
 		"method":        method,
 		"status_code":   resp.StatusCode,
 		"status":        resp.Status,
-		"original_host": originalHost,
+		"original_host": original.Host,
 		"redirected":    redirected,
 		"request_host":  resp.Request.URL.Host,
 		"current_host":  currentHost,
@@ -1241,6 +1226,18 @@ func handleManifestResponse(log *zerolog.Logger,
 			Msg("Registry returned 429 for manifest request")
 
 		return manifestReply{}, ratelimit.FromResponse(resp, body)
+	}
+
+	// A redirect host may serve the challenge but not the manifest, so its 401
+	// or 404 is retried on the registry's own host.
+	if redirected && retriesOnOriginalHost(resp.StatusCode, currentHost, original.Host) {
+		log.Debug().
+			Fields(fields).
+			Msg("401/404 on redirected host, retrying on original host")
+
+		moveToOrigin(parsedURL, original)
+
+		return manifestReply{digest: "", retryURL: parsedURL.String(), redirect: false}, nil
 	}
 
 	// A refused repository would refuse a GET too.
@@ -1298,7 +1295,7 @@ func handleManifestResponse(log *zerolog.Logger,
 		}
 	}
 
-	// Check for successful status code (only for GET requests, since HEAD is handled above).
+	// Only a 2xx response carries a digest.
 	successCondition := resp.StatusCode >= http.StatusOK &&
 		resp.StatusCode < http.StatusMultipleChoices
 	log.Debug().
@@ -1307,12 +1304,10 @@ func handleManifestResponse(log *zerolog.Logger,
 		Msg("Checking success status condition")
 
 	if !successCondition {
-		// For HEAD requests, do not retry on 404 to avoid unnecessary GET fallback
-		if method == http.MethodHead && resp.StatusCode == http.StatusNotFound {
+		if resp.StatusCode == http.StatusNotFound {
 			log.Debug().
 				Fields(fields).
-				Str("error", "HEAD request returned 404, not retrying").
-				Msg("Response status not successful")
+				Msg("Registry has no such manifest")
 
 			return manifestReply{}, fmt.Errorf(
 				"%w: %w: status %s",
@@ -1322,25 +1317,25 @@ func handleManifestResponse(log *zerolog.Logger,
 			)
 		}
 
-		// Only a request the registry's own challenge redirected is retried. A
-		// mirror's token belongs to the mirror. The next endpoint is tried anyway.
-		// The caller passes redirected as false for a mirror.
-		if redirected && retriesOnOriginalHost(resp.StatusCode, currentHost, originalHost) {
-			log.Debug().
-				Fields(fields).
-				Msg("401/404 on redirected host, retrying on original host")
-
-			parsedURL.Host = originalHost
-
-			return manifestReply{digest: "", retryURL: parsedURL.String(), redirect: false}, nil
-		}
-
 		if refused {
 			log.Debug().
 				Fields(fields).
 				Msg("Registry denied access to the repository")
 
-			return manifestReply{}, fmt.Errorf("%w: status %s", errRepositoryDenied, resp.Status)
+			return manifestReply{}, fmt.Errorf("%w: %w: status %s", errRepositoryDenied, errManifestDenied, resp.Status)
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			log.Debug().
+				Fields(fields).
+				Msg("Registry denied the manifest request")
+
+			return manifestReply{}, fmt.Errorf(
+				"%w: %w: status %s",
+				errManifestDenied,
+				errInvalidRegistryResponse,
+				resp.Status,
+			)
 		}
 
 		log.Debug().
@@ -1404,22 +1399,15 @@ func retriesOnOriginalHost(status int, requestHost, originalHost string) bool {
 		!strings.EqualFold(requestHost, originalHost)
 }
 
-// challengeRedirectHost returns the host a manifest request goes to first
-// after the registry's challenge redirected to another host.
+// moveToOrigin sets a URL's scheme and host to those of an origin and keeps its
+// path and query.
 //
 // Parameters:
-//   - result: The token result of the challenge.
-//   - originalHost: The image registry's host.
-//
-// Returns:
-//   - string: The redirect host. It is empty when the challenge was not
-//     redirected or stayed on originalHost, compared case-insensitively.
-func challengeRedirectHost(result auth.TokenResult, originalHost string) string {
-	if strings.EqualFold(result.RedirectHost, originalHost) {
-		return ""
-	}
-
-	return result.RedirectHost
+//   - u: The URL to change.
+//   - origin: The scheme and host to move the URL to.
+func moveToOrigin(u *url.URL, origin url.URL) {
+	u.Scheme = origin.Scheme
+	u.Host = origin.Host
 }
 
 // extractHeadDigest extracts the image digest from a HEAD response's headers.

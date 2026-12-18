@@ -473,6 +473,43 @@ func TestSession_ExcludeApplied(t *testing.T) {
 	})
 }
 
+// TestSession_IncludeApplied verifies that IncludeApplied appends each
+// container a Compose apply replaced that the plan lacks, once each.
+func TestSession_IncludeApplied(t *testing.T) {
+	t.Parallel()
+
+	planned := gitAssociatedContainer("planned", "/planned", "myapp:latest", nil)
+	appliedPlanned := gitAssociatedContainer("applied-planned", "/applied-planned", "myapp:latest", nil)
+	appliedOut := gitAssociatedContainer("applied-out", "/applied-out", "myapp:latest", nil)
+	other := gitAssociatedContainer("other", "/other", "other:latest", nil)
+
+	t.Run("returns the plan when the session is nil or nothing was applied", func(t *testing.T) {
+		t.Parallel()
+
+		plan := []*container.Container{planned}
+
+		var sess *Session
+		assert.Equal(t, plan, sess.IncludeApplied(plan, []*container.Container{appliedOut}))
+
+		sess = NewSession(gitTestClient(t), composeApply.NewClient(dockerConfig.Docker{}))
+		assert.Equal(t, plan, sess.IncludeApplied(plan, []*container.Container{appliedOut}))
+	})
+
+	t.Run("adds the replaced containers the plan lacks", func(t *testing.T) {
+		t.Parallel()
+
+		sess := NewSession(gitTestClient(t), composeApply.NewClient(dockerConfig.Docker{}))
+		sess.applied[appliedPlanned.ID()] = struct{}{}
+		sess.applied[appliedOut.ID()] = struct{}{}
+
+		got := sess.IncludeApplied(
+			[]*container.Container{planned, appliedPlanned},
+			[]*container.Container{planned, appliedPlanned, appliedOut, other},
+		)
+		assert.Equal(t, []*container.Container{planned, appliedPlanned, appliedOut}, got)
+	})
+}
+
 // TestSession_NoRestartBuiltIDs verifies the snapshot of containers built
 // during a no-restart update.
 func TestSession_NoRestartBuiltIDs(t *testing.T) {
@@ -502,6 +539,29 @@ func TestSession_NoRestartBuiltIDs(t *testing.T) {
 
 		assert.Len(t, sess.built, 1, "the snapshot must not share the session's map")
 	})
+}
+
+// TestSession_BuildOnlyIDs verifies that only a no-restart session returns IDs,
+// and only for containers whose Git check found a newer commit.
+func TestSession_BuildOnlyIDs(t *testing.T) {
+	t.Parallel()
+
+	rebuilt := mockUpdate.CreateMockContainer("rebuilt", "/rebuilt", "app:latest", time.Now())
+	current := mockUpdate.CreateMockContainer("current", "/current", "app:latest", time.Now())
+
+	for _, c := range []*container.Container{rebuilt, current} {
+		c.SetStale(true)
+	}
+
+	sess := NewSession(gitTestClient(t), composeApply.NewClient(dockerConfig.Docker{}))
+	sess.store(rebuilt.ID(), git.CheckResult{Stale: true})
+	sess.store(current.ID(), git.CheckResult{})
+
+	containers := []*container.Container{rebuilt, current}
+
+	assert.Equal(t, map[container.ContainerID]struct{}{"rebuilt": {}},
+		sess.BuildOnlyIDs(containers, updateParams.Params{NoRestart: true}))
+	assert.Nil(t, sess.BuildOnlyIDs(containers, updateParams.Params{}))
 }
 
 // TestSession_ComposeContainerIDs checks which containers a session reports

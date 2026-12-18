@@ -68,17 +68,21 @@ func TestUpdate_PostChecksTargetCurrentContainers(t *testing.T) {
 			afterUpdate := scanned
 
 			client := newMockClient(t)
-			client.EXPECT().IsContainerStale(mock.Anything, scanned, mock.Anything).
+			client.EXPECT().IsContainerStale(mock.Anything, scanned, mock.Anything, mock.Anything).
 				Return(tt.stale, container.ImageID("sha256:new"), "", nil).Once()
 
 			if tt.stale {
 				afterUpdate = appContainer(newID)
 
 				client.EXPECT().GetImageAnnotations(mock.Anything, mock.Anything).Return(oci.Annotations{})
-				client.EXPECT().StopAndRemoveContainer(mock.Anything, scanned, mock.Anything).Return(nil).Once()
-				client.EXPECT().CreateContainer(mock.Anything, scanned).Return(container.ContainerID(newID), nil).Once()
+				client.EXPECT().CreateContainer(mock.Anything, scanned, scanned.ReplacementName()).
+					Return(container.ContainerID(newID), nil).Once()
+				client.EXPECT().StopContainer(mock.Anything, scanned, mock.Anything).Return(nil).Once()
+				client.EXPECT().RenameContainer(mock.Anything, scanned.ID(), scanned.ReplacedName()).Return(nil).Once()
+				client.EXPECT().RenameContainer(mock.Anything, container.ContainerID(newID), scanned.Name()).Return(nil).Once()
 				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(newID)).Return(nil).Once()
 				client.EXPECT().GetContainer(mock.Anything, container.ContainerID(newID)).Return(afterUpdate, nil)
+				client.EXPECT().RemoveContainer(mock.Anything, scanned).Return(nil).Once()
 			}
 
 			// The scan lists the container before the update, and the post-checks
@@ -91,8 +95,8 @@ func TestUpdate_PostChecksTargetCurrentContainers(t *testing.T) {
 			var targets []container.ContainerID
 
 			client.EXPECT().
-				ExecuteCommand(mock.Anything, mock.Anything, postCheck, mock.Anything, mock.Anything, mock.Anything).
-				Run(func(_ context.Context, c *container.Container, _ string, _, _, _ int) {
+				ExecuteCommand(mock.Anything, mock.Anything, postCheck, mock.Anything, mock.Anything).
+				Run(func(_ context.Context, c *container.Container, _ string, _ int, _ string) {
 					targets = append(targets, c.ID())
 				}).
 				Return(false, nil)

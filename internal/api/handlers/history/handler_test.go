@@ -1,12 +1,12 @@
 package history
 
 import (
+	"errors"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v3"
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,202 +31,125 @@ func newTestLogger(t *testing.T) *zerolog.Logger {
 	return new(zerolog.New(w))
 }
 
-func TestNew(t *testing.T) {
-	h := New(newTestLogger(t), func(_, _ *time.Time, _ int) []metrics.HistoryEntry { return nil })
-	require.NotNil(t, h)
-	assert.Equal(t, "/v1/history", h.Path)
+// bound returns a time bound that a request gave.
+//
+// Parameters:
+//   - value: The time the request gives.
+//
+// Returns:
+//   - timeBound: The bound, marked as given.
+func bound(value time.Time) timeBound {
+	return timeBound{Value: value, IsSet: true}
 }
 
+// TestHandler_Handle verifies that the response lists the entries the history
+// returns with their count, including the containers an entry lists.
 func TestHandler_Handle(t *testing.T) {
+	t.Parallel()
+
 	entries := []metrics.HistoryEntry{
-		{Scanned: 5, Updated: 2, Failed: 0, Restarted: 0, Skipped: 3},
-		{Scanned: 5, Updated: 1, Failed: 0, Restarted: 0, Skipped: 4},
+		{Scanned: 5, Skipped: 5},
+		{
+			Scanned: 5, Updated: 1, Skipped: 4,
+			Containers: []metrics.ContainerOutcome{
+				{Name: "web", Image: "nginx:latest", ImageID: "aaa", LatestImageID: "bbb", State: "Updated"},
+			},
+		},
 	}
 
 	h := New(newTestLogger(t), func(_, _ *time.Time, _ int) []metrics.HistoryEntry { return entries })
 
-	app := fiber.New(fiber.Config{})
-	app.Get("/v1/history", h.Handle)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/history", nil)
-	resp, err := app.Test(req)
+	out, err := h.Handle(t.Context(), &Input{})
 	require.NoError(t, err)
 
-	defer resp.Body.Close()
+	assert.Equal(t, entries, out.Body.Entries)
+	assert.Equal(t, 2, out.Body.Count)
+	assert.Equal(t, "v1", out.Body.APIVersion)
 
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	_, err = time.Parse(time.RFC3339, out.Body.Timestamp)
+	assert.NoError(t, err, "the timestamp is RFC 3339")
 }
 
-func TestHandler_HandleWithInvalidSince(t *testing.T) {
-	h := New(newTestLogger(t), func(_, _ *time.Time, _ int) []metrics.HistoryEntry { return nil })
+// TestHandler_Handle_filters verifies which filters the history is read with. A time
+// the request leaves out is passed as nil, and one it gives keeps its instant
+// and its zone. The zero time counts as a time the request gives.
+func TestHandler_Handle_filters(t *testing.T) {
+	t.Parallel()
 
-	app := fiber.New(fiber.Config{})
-	app.Get("/v1/history", h.Handle)
+	since := time.Date(2024, 1, 1, 0, 0, 0, 0, time.FixedZone("", 5*3600+30*60))
+	until := time.Date(2024, 6, 1, 0, 0, 0, 123000000, time.UTC)
 
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/history?since=not-a-date", nil)
-	resp, err := app.Test(req)
-	require.NoError(t, err)
+	var zero time.Time
 
-	defer resp.Body.Close()
-
-	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-}
-
-func TestHandler_HandleWithInvalidLimit(t *testing.T) {
-	h := New(newTestLogger(t), func(_, _ *time.Time, _ int) []metrics.HistoryEntry { return nil })
-
-	app := fiber.New(fiber.Config{})
-	app.Get("/v1/history", h.Handle)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/history?limit=abc", nil)
-	resp, err := app.Test(req)
-	require.NoError(t, err)
-
-	defer resp.Body.Close()
-
-	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-}
-
-func TestHandler_HandleWithValidTimeRange(t *testing.T) {
-	entries := []metrics.HistoryEntry{
-		{Scanned: 3, Updated: 1, Failed: 0, Restarted: 0, Skipped: 2},
+	tests := []struct {
+		name      string
+		in        Input
+		wantSince *time.Time
+		wantUntil *time.Time
+		wantLimit int
+	}{
+		{name: "no filter", in: Input{}},
+		{name: "since alone", in: Input{Since: bound(since)}, wantSince: &since},
+		{name: "until alone", in: Input{Until: bound(until)}, wantUntil: &until},
+		{
+			name:      "range and limit",
+			in:        Input{Since: bound(since), Until: bound(until), Limit: 10},
+			wantSince: &since,
+			wantUntil: &until,
+			wantLimit: 10,
+		},
+		{
+			name:      "since equal to until",
+			in:        Input{Since: bound(until), Until: bound(until)},
+			wantSince: &until,
+			wantUntil: &until,
+		},
+		{name: "zero time as since", in: Input{Since: bound(zero)}, wantSince: &zero},
+		{name: "zero time as until", in: Input{Until: bound(zero)}, wantUntil: &zero},
 	}
 
-	var (
-		gotSince, gotUntil *time.Time
-		gotLimit           int
-	)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	h := New(newTestLogger(t), func(since, until *time.Time, limit int) []metrics.HistoryEntry {
-		gotSince = since
-		gotUntil = until
-		gotLimit = limit
+			var (
+				gotSince, gotUntil *time.Time
+				gotLimit           int
+			)
 
-		return entries
-	})
+			h := New(newTestLogger(t), func(since, until *time.Time, limit int) []metrics.HistoryEntry {
+				gotSince, gotUntil, gotLimit = since, until, limit
 
-	app := fiber.New(fiber.Config{})
-	app.Get("/v1/history", h.Handle)
+				return nil
+			})
 
-	sinceStr := "2024-01-01T00:00:00Z"
-	untilStr := "2024-06-01T00:00:00Z"
+			_, err := h.Handle(t.Context(), &tt.in)
+			require.NoError(t, err)
 
-	req := httptest.NewRequestWithContext(
-		t.Context(),
-		http.MethodGet,
-		"/v1/history?since="+sinceStr+"&until="+untilStr+"&limit=10",
-		nil,
-	)
-	resp, err := app.Test(req)
-	require.NoError(t, err)
-
-	defer resp.Body.Close()
-
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.NotNil(t, gotSince)
-	assert.NotNil(t, gotUntil)
-	assert.Equal(t, 10, gotLimit)
+			assert.Equal(t, tt.wantSince, gotSince)
+			assert.Equal(t, tt.wantUntil, gotUntil)
+			assert.Equal(t, tt.wantLimit, gotLimit)
+		})
+	}
 }
 
-func TestHandler_HandleWithInvalidUntil(t *testing.T) {
-	h := New(newTestLogger(t), func(_, _ *time.Time, _ int) []metrics.HistoryEntry { return nil })
+// TestHandler_Handle_sinceAfterUntil verifies that a range that ends before it
+// starts is a 400 error and never reaches the history.
+func TestHandler_Handle_sinceAfterUntil(t *testing.T) {
+	t.Parallel()
 
-	app := fiber.New(fiber.Config{})
-	app.Get("/v1/history", h.Handle)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/history?until=not-a-date", nil)
-	resp, err := app.Test(req)
-	require.NoError(t, err)
-
-	defer resp.Body.Close()
-
-	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-}
-
-func TestHandler_HandleWithNegativeLimit(t *testing.T) {
-	h := New(newTestLogger(t), func(_, _ *time.Time, _ int) []metrics.HistoryEntry { return nil })
-
-	app := fiber.New(fiber.Config{})
-	app.Get("/v1/history", h.Handle)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/history?limit=-5", nil)
-	resp, err := app.Test(req)
-	require.NoError(t, err)
-
-	defer resp.Body.Close()
-
-	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-}
-
-func TestHandler_Handle_WithTimezoneOffset(t *testing.T) {
-	var capturedSince *time.Time
-
-	h := New(newTestLogger(t), func(since, _ *time.Time, _ int) []metrics.HistoryEntry {
-		capturedSince = since
+	h := New(newTestLogger(t), func(_, _ *time.Time, _ int) []metrics.HistoryEntry {
+		t.Error("the history was read for an invalid range")
 
 		return nil
 	})
 
-	app := fiber.New(fiber.Config{})
-	app.Get("/v1/history", h.Handle)
+	later := time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)
 
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/history?since=2024-06-15T12:30:45%2B05:30", nil)
-	resp, err := app.Test(req)
-	require.NoError(t, err)
+	out, err := h.Handle(t.Context(), &Input{Since: bound(later), Until: bound(later.Add(-time.Hour))})
+	assert.Nil(t, out)
 
-	defer resp.Body.Close()
-
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	require.NotNil(t, capturedSince)
-
-	_, offset := capturedSince.Zone()
-	assert.Equal(t, 5*3600+30*60, offset, "should preserve timezone offset (+05:30)")
-}
-
-func TestHandler_Handle_WithFractionalSeconds(t *testing.T) {
-	var capturedUntil *time.Time
-
-	h := New(newTestLogger(t), func(_, until *time.Time, _ int) []metrics.HistoryEntry {
-		capturedUntil = until
-
-		return nil
-	})
-
-	app := fiber.New(fiber.Config{})
-	app.Get("/v1/history", h.Handle)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/history?until=2024-06-15T12:30:45.123Z", nil)
-	resp, err := app.Test(req)
-	require.NoError(t, err)
-
-	defer resp.Body.Close()
-
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	require.NotNil(t, capturedUntil)
-	assert.Equal(t, 123000000, capturedUntil.Nanosecond(), "should preserve fractional seconds")
-}
-
-func TestHandler_Handle_NegativeTimezone(t *testing.T) {
-	var capturedSince *time.Time
-
-	h := New(newTestLogger(t), func(since, _ *time.Time, _ int) []metrics.HistoryEntry {
-		capturedSince = since
-
-		return nil
-	})
-
-	app := fiber.New(fiber.Config{})
-	app.Get("/v1/history", h.Handle)
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/history?since=2024-06-15T12:30:45-08:00", nil)
-	resp, err := app.Test(req)
-	require.NoError(t, err)
-
-	defer resp.Body.Close()
-
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	require.NotNil(t, capturedSince)
-
-	_, offset := capturedSince.Zone()
-	assert.Equal(t, -8*3600, offset, "should preserve negative timezone offset")
+	statusErr, ok := errors.AsType[huma.StatusError](err)
+	require.True(t, ok, "the error carries a status")
+	assert.Equal(t, http.StatusBadRequest, statusErr.GetStatus())
 }

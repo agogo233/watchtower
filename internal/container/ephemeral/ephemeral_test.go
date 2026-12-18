@@ -3,6 +3,7 @@ package ephemeral
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -14,12 +15,16 @@ import (
 
 	cerrdefs "github.com/containerd/errdefs"
 	dockerContainer "github.com/moby/moby/api/types/container"
+	dockerImage "github.com/moby/moby/api/types/image"
+	dockerMount "github.com/moby/moby/api/types/mount"
+	dockerNetwork "github.com/moby/moby/api/types/network"
 	dockerClient "github.com/moby/moby/client"
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	mockContainer "github.com/nicholas-fedor/watchtower/internal/container/mocks"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
+	dockerConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/docker"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/containerfixture"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/logcapture"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/modelfixture"
@@ -44,416 +49,6 @@ func hasPrefixedElement(values []string, prefix string) bool {
 func TestEphemeralOrchestrator(t *testing.T) {
 	t.Parallel()
 
-	t.Run("parseEnvVar", func(t *testing.T) {
-		t.Parallel()
-
-		t.Run("should parse KEY=VALUE correctly", func(t *testing.T) {
-			t.Parallel()
-
-			key, value, found := parseEnvVar("DOCKER_HOST=tcp://localhost:2375")
-
-			assert.True(t, found)
-			assert.Equal(t, "DOCKER_HOST", key)
-			assert.Equal(t, "tcp://localhost:2375", value)
-		})
-
-		t.Run("should parse KEY= with empty value", func(t *testing.T) {
-			t.Parallel()
-
-			key, value, found := parseEnvVar("EMPTY=")
-
-			assert.True(t, found)
-			assert.Equal(t, "EMPTY", key)
-			assert.Empty(t, value)
-		})
-
-		t.Run("should return not found for KEY without equals sign", func(t *testing.T) {
-			t.Parallel()
-
-			key, value, found := parseEnvVar("NOEQUALS")
-
-			assert.False(t, found)
-			assert.Empty(t, key)
-			assert.Empty(t, value)
-		})
-
-		t.Run("should preserve value after second equals sign", func(t *testing.T) {
-			t.Parallel()
-
-			key, value, found := parseEnvVar("URL=http://host:8080/path")
-
-			assert.True(t, found)
-			assert.Equal(t, "URL", key)
-			assert.Equal(t, "http://host:8080/path", value)
-		})
-	})
-
-	t.Run("isLocalDockerHost", func(t *testing.T) {
-		t.Parallel()
-
-		t.Run("should return true for unix:// scheme", func(t *testing.T) {
-			t.Parallel()
-
-			assert.True(t, isLocalDockerHost(newTestLogger(t), "unix:///var/run/docker.sock"))
-		})
-
-		t.Run("should return true for npipe:// scheme", func(t *testing.T) {
-			t.Parallel()
-
-			assert.True(t, isLocalDockerHost(newTestLogger(t), "npipe:////./pipe/docker_engine"))
-		})
-
-		t.Run("should return true for absolute Unix path", func(t *testing.T) {
-			t.Parallel()
-
-			assert.True(t, isLocalDockerHost(newTestLogger(t), "/path/to/docker.sock"))
-		})
-
-		t.Run("should return true for Windows pipe path", func(t *testing.T) {
-			t.Parallel()
-
-			assert.True(t, isLocalDockerHost(newTestLogger(t), "//./pipe/docker_engine"))
-		})
-
-		t.Run("should return false for tcp:// scheme", func(t *testing.T) {
-			t.Parallel()
-
-			assert.False(t, isLocalDockerHost(newTestLogger(t), "tcp://host:2375"))
-		})
-
-		t.Run("should return false for http:// scheme", func(t *testing.T) {
-			t.Parallel()
-
-			assert.False(t, isLocalDockerHost(newTestLogger(t), "http://host:2375"))
-		})
-
-		t.Run("should return false for https:// scheme", func(t *testing.T) {
-			t.Parallel()
-
-			assert.False(t, isLocalDockerHost(newTestLogger(t), "https://host:2376"))
-		})
-
-		t.Run("should return false for ssh:// scheme", func(t *testing.T) {
-			t.Parallel()
-
-			assert.False(t, isLocalDockerHost(newTestLogger(t), "ssh://user@host"))
-		})
-	})
-
-	t.Run("extractSocketPath", func(t *testing.T) {
-		t.Parallel()
-
-		t.Run("should extract path from unix:// URL", func(t *testing.T) {
-			t.Parallel()
-
-			assert.Equal(t, "/var/run/docker.sock", extractSocketPath("unix:///var/run/docker.sock"))
-		})
-
-		t.Run("should extract path from npipe:// URL", func(t *testing.T) {
-			t.Parallel()
-
-			assert.Equal(t, "//./pipe/docker_engine", extractSocketPath("npipe:////./pipe/docker_engine"))
-		})
-
-		t.Run("should return bare path as-is", func(t *testing.T) {
-			t.Parallel()
-
-			assert.Equal(t, "/var/run/docker.sock", extractSocketPath("/var/run/docker.sock"))
-		})
-
-		t.Run("should return empty for tcp:// URL", func(t *testing.T) {
-			t.Parallel()
-
-			assert.Empty(t, extractSocketPath("tcp://host:2375"))
-		})
-	})
-
-	t.Run("appendDockerEnvVars", func(t *testing.T) {
-		t.Parallel()
-
-		t.Run("should append nothing for empty config", func(t *testing.T) {
-			t.Parallel()
-
-			env := []string{"EXISTING=val"}
-			config := &dockerConnectionConfig{}
-			result := appendDockerEnvVars(env, config)
-
-			assert.Equal(t, []string{"EXISTING=val"}, result)
-		})
-
-		t.Run("should append Host only when set", func(t *testing.T) {
-			t.Parallel()
-
-			env := []string{}
-			config := &dockerConnectionConfig{Host: "tcp://host:2375"}
-			result := appendDockerEnvVars(env, config)
-
-			require.Len(t, result, 1)
-			assert.Contains(t, result, "DOCKER_HOST=tcp://host:2375")
-		})
-
-		t.Run("should append all fields when populated", func(t *testing.T) {
-			t.Parallel()
-
-			env := []string{}
-			config := &dockerConnectionConfig{
-				Host:       "tcp://host:2376",
-				TLSVerify:  "1",
-				CertPath:   "/certs",
-				APIVersion: "1.41",
-			}
-			result := appendDockerEnvVars(env, config)
-
-			require.Len(t, result, 4)
-			assert.Contains(t, result, "DOCKER_HOST=tcp://host:2376")
-			assert.Contains(t, result, "DOCKER_TLS_VERIFY=1")
-			assert.Contains(t, result, "DOCKER_CERT_PATH=/certs")
-			assert.Contains(t, result, "DOCKER_API_VERSION=1.41")
-		})
-
-		t.Run("should append only populated fields", func(t *testing.T) {
-			t.Parallel()
-
-			env := []string{"HOME=/root"}
-			config := &dockerConnectionConfig{
-				Host:      "tcp://host:2375",
-				TLSVerify: "1",
-			}
-			result := appendDockerEnvVars(env, config)
-
-			require.Len(t, result, 3)
-			assert.Contains(t, result, "HOME=/root")
-			assert.Contains(t, result, "DOCKER_HOST=tcp://host:2375")
-			assert.Contains(t, result, "DOCKER_TLS_VERIFY=1")
-			assert.False(t, hasPrefixedElement(result, "DOCKER_CERT_PATH"), "%v", result)
-			assert.False(t, hasPrefixedElement(result, "DOCKER_API_VERSION"), "%v", result)
-		})
-	})
-
-	t.Run("extractDockerConnectionConfig", func(t *testing.T) {
-		t.Parallel()
-
-		t.Run("no DOCKER_HOST env var is set", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should return default local socket config", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source1"),
-					containerfixture.WithName("watchtower"),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				require.NotNil(t, config)
-				assert.True(t, config.IsLocal)
-				assert.Empty(t, config.Host)
-				assert.Equal(t, defaultSocketBind(), config.SocketBind)
-			})
-		})
-
-		t.Run("DOCKER_HOST is a unix:// socket", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should detect as local", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source2"),
-					containerfixture.WithName("watchtower"),
-					containerfixture.WithEnv([]string{
-						"DOCKER_HOST=unix:///custom/docker.sock",
-					}),
-					containerfixture.WithBinds([]string{
-						"/var/run/docker.sock:/custom/docker.sock",
-					}),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				assert.True(t, config.IsLocal)
-				assert.Equal(t, "unix:///custom/docker.sock", config.Host)
-				assert.Equal(t, "/var/run/docker.sock:/custom/docker.sock", config.SocketBind)
-			})
-		})
-
-		t.Run("DOCKER_HOST is a npipe://", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should detect as local", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source3"),
-					containerfixture.WithName("watchtower"),
-					containerfixture.WithEnv([]string{
-						"DOCKER_HOST=npipe:////./pipe/docker_engine",
-					}),
-					containerfixture.WithBinds([]string{
-						"//./pipe/docker_engine://./pipe/docker_engine",
-					}),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				assert.True(t, config.IsLocal)
-				assert.Equal(t, "npipe:////./pipe/docker_engine", config.Host)
-				assert.Equal(t, "//./pipe/docker_engine://./pipe/docker_engine", config.SocketBind)
-			})
-		})
-
-		t.Run("DOCKER_HOST is tcp://", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should detect as remote", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source4"),
-					containerfixture.WithName("watchtower"),
-					containerfixture.WithEnv([]string{
-						"DOCKER_HOST=tcp://remote-host:2375",
-					}),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				assert.False(t, config.IsLocal)
-				assert.Equal(t, "tcp://remote-host:2375", config.Host)
-				// Remote connections do not use socket bind.
-				assert.Empty(t, config.SocketBind)
-			})
-		})
-
-		t.Run("DOCKER_HOST is https://", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should detect as remote", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source5"),
-					containerfixture.WithName("watchtower"),
-					containerfixture.WithEnv([]string{
-						"DOCKER_HOST=https://remote-host:2376",
-					}),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				assert.False(t, config.IsLocal)
-				assert.Equal(t, "https://remote-host:2376", config.Host)
-			})
-		})
-
-		t.Run("DOCKER_HOST is ssh://", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should detect as remote", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source6"),
-					containerfixture.WithName("watchtower"),
-					containerfixture.WithEnv([]string{
-						"DOCKER_HOST=ssh://user@remote-host",
-					}),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				assert.False(t, config.IsLocal)
-				assert.Equal(t, "ssh://user@remote-host", config.Host)
-			})
-		})
-
-		t.Run("TLS configuration is present", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should pass through TLS settings", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source7"),
-					containerfixture.WithName("watchtower"),
-					containerfixture.WithEnv([]string{
-						"DOCKER_HOST=tcp://remote:2376",
-						"DOCKER_TLS_VERIFY=1",
-						"DOCKER_CERT_PATH=/certs",
-					}),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				assert.Equal(t, "1", config.TLSVerify)
-				assert.Equal(t, "/certs", config.CertPath)
-				assert.False(t, config.IsLocal)
-			})
-		})
-
-		t.Run("API version is set", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should pass through API version", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source8"),
-					containerfixture.WithName("watchtower"),
-					containerfixture.WithEnv([]string{
-						"DOCKER_API_VERSION=1.41",
-					}),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				assert.Equal(t, "1.41", config.APIVersion)
-			})
-		})
-
-		t.Run("source has socket bind in host config", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should extract socket bind from source", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source9"),
-					containerfixture.WithName("watchtower"),
-					containerfixture.WithBinds([]string{
-						"/custom/docker.sock:/var/run/docker.sock",
-						"/data:/data",
-					}),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				assert.True(t, config.IsLocal)
-				assert.Equal(t, "/custom/docker.sock:/var/run/docker.sock", config.SocketBind)
-			})
-		})
-
-		t.Run("container has no config or env", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should return default config gracefully", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container(
-					containerfixture.WithID("source10"),
-					containerfixture.WithName("watchtower"),
-				)
-
-				config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-				require.NotNil(t, config)
-				assert.True(t, config.IsLocal)
-				assert.Empty(t, config.Host)
-			})
-		})
-	})
-
 	t.Run("buildOrchestratorConfig", func(t *testing.T) {
 		t.Parallel()
 
@@ -468,12 +63,8 @@ func TestEphemeralOrchestrator(t *testing.T) {
 					containerfixture.WithName("watchtower-test"),
 					containerfixture.WithImageName("watchtower:latest"),
 				)
-				connConfig := &dockerConnectionConfig{
-					IsLocal:    true,
-					SocketBind: "/var/run/docker.sock:/var/run/docker.sock",
-				}
 
-				config := buildOrchestratorConfig(source, "watchtower:v2", "old1,old2", connConfig, false)
+				config := buildOrchestratorConfig(source, "watchtower:v2", "old1,old2", false, Settings{})
 
 				require.NotNil(t, config)
 				assert.Equal(t, "watchtower:v2", config.Image)
@@ -507,7 +98,7 @@ func TestEphemeralOrchestrator(t *testing.T) {
 					containerfixture.WithNetworkMode("container:vpn"),
 				)
 
-				config := buildOrchestratorConfig(source, "watchtower:v2", "", nil, false)
+				config := buildOrchestratorConfig(source, "watchtower:v2", "", false, Settings{})
 
 				assert.Contains(t, config.Env, "WT_ORCHESTRATOR_NETWORK_CONTAINER=vpn")
 			})
@@ -525,9 +116,31 @@ func TestEphemeralOrchestrator(t *testing.T) {
 					containerfixture.WithImageName("watchtower:latest"),
 				)
 
-				config := buildOrchestratorConfig(source, "watchtower:v2", "", nil, true)
+				config := buildOrchestratorConfig(source, "watchtower:v2", "", true, Settings{})
 
 				assert.Contains(t, config.Env, "WT_ORCHESTRATOR_CLEANUP=true")
+			})
+		})
+
+		t.Run("the old instance has settings", func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("should pass them unchanged", func(t *testing.T) {
+				t.Parallel()
+
+				source := modelfixture.Container(
+					containerfixture.WithID("abc123"),
+					containerfixture.WithName("watchtower"),
+					containerfixture.WithImageName("watchtower:latest"),
+				)
+
+				config := buildOrchestratorConfig(source, "watchtower:v2", "", false, Settings{
+					Env: []string{"WATCHTOWER_REMOVE_VOLUMES=true", "WATCHTOWER_LOG_LEVEL=debug", "NO_COLOR=1"},
+				})
+
+				assert.Contains(t, config.Env, "WATCHTOWER_REMOVE_VOLUMES=true")
+				assert.Contains(t, config.Env, "WATCHTOWER_LOG_LEVEL=debug")
+				assert.Contains(t, config.Env, "NO_COLOR=1")
 			})
 		})
 
@@ -542,21 +155,17 @@ func TestEphemeralOrchestrator(t *testing.T) {
 					containerfixture.WithName("watchtower"),
 					containerfixture.WithImageName("watchtower:latest"),
 				)
-				connConfig := &dockerConnectionConfig{
-					IsLocal:    true,
-					SocketBind: "/var/run/docker.sock:/var/run/docker.sock",
-				}
 
-				config := buildOrchestratorConfig(source, "watchtower:v2", "", connConfig, false)
+				config := buildOrchestratorConfig(source, "watchtower:v2", "", false, Settings{})
 
 				assert.Contains(t, config.Env, "WT_ORCHESTRATOR_CONTAINER_CHAIN=")
 			})
 		})
 
-		t.Run("connConfig has Docker env vars", func(t *testing.T) {
+		t.Run("the old instance has Docker connection settings", func(t *testing.T) {
 			t.Parallel()
 
-			t.Run("should forward Docker connection environment variables", func(t *testing.T) {
+			t.Run("should forward them as the Docker environment variables", func(t *testing.T) {
 				t.Parallel()
 
 				source := modelfixture.Container(
@@ -564,27 +173,27 @@ func TestEphemeralOrchestrator(t *testing.T) {
 					containerfixture.WithName("watchtower"),
 					containerfixture.WithImageName("watchtower:latest"),
 				)
-				connConfig := &dockerConnectionConfig{
-					Host:       "tcp://remote:2375",
-					TLSVerify:  "1",
-					CertPath:   "/certs",
-					APIVersion: "1.41",
-					IsLocal:    false,
-				}
 
-				config := buildOrchestratorConfig(source, "watchtower:v2", "chain1", connConfig, false)
+				config := buildOrchestratorConfig(source, "watchtower:v2", "chain1", false, Settings{
+					Docker: dockerConfig.Docker{
+						Host:       "tcp://remote:2376",
+						APIVersion: "1.41",
+						CertPath:   "/certs",
+						TLSVerify:  true,
+					},
+				})
 
-				assert.Contains(t, config.Env, "DOCKER_HOST=tcp://remote:2375")
+				assert.Contains(t, config.Env, "DOCKER_HOST=tcp://remote:2376")
 				assert.Contains(t, config.Env, "DOCKER_TLS_VERIFY=1")
 				assert.Contains(t, config.Env, "DOCKER_CERT_PATH=/certs")
 				assert.Contains(t, config.Env, "DOCKER_API_VERSION=1.41")
 			})
 		})
 
-		t.Run("connConfig is nil", func(t *testing.T) {
+		t.Run("the old instance has no Docker connection settings", func(t *testing.T) {
 			t.Parallel()
 
-			t.Run("should not include Docker env vars", func(t *testing.T) {
+			t.Run("should leave out the Docker environment variables", func(t *testing.T) {
 				t.Parallel()
 
 				source := modelfixture.Container(
@@ -593,11 +202,11 @@ func TestEphemeralOrchestrator(t *testing.T) {
 					containerfixture.WithImageName("watchtower:latest"),
 				)
 
-				config := buildOrchestratorConfig(source, "watchtower:v2", "chain1", nil, false)
+				config := buildOrchestratorConfig(source, "watchtower:v2", "chain1", false, Settings{})
 
-				// Should still have orchestrator env vars but no Docker env vars.
+				// The orchestrator variables are still set.
 				assert.Contains(t, config.Env, "WT_ORCHESTRATOR_OLD_ID=abc123")
-				assert.False(t, hasPrefixedElement(config.Env, "DOCKER_HOST"), "%v", config.Env)
+				assert.False(t, hasPrefixedElement(config.Env, "DOCKER_"), "%v", config.Env)
 			})
 		})
 	})
@@ -605,21 +214,25 @@ func TestEphemeralOrchestrator(t *testing.T) {
 	t.Run("buildOrchestratorHostConfig", func(t *testing.T) {
 		t.Parallel()
 
-		t.Run("should return a host config with AutoRemove", func(t *testing.T) {
+		t.Run("should return a host config with AutoRemove and the given mounts", func(t *testing.T) {
 			t.Parallel()
 
+			binds := []string{"/var/run/docker.sock:/var/run/docker.sock"}
+			mounts := []dockerMount.Mount{{Type: dockerMount.TypeBind, Source: "/srv/certs", Target: "/certs"}}
 			source := modelfixture.Container()
-			hostConfig := buildOrchestratorHostConfig(nil, source)
+			hostConfig := buildOrchestratorHostConfig(binds, mounts, source)
 
 			require.NotNil(t, hostConfig)
 			assert.True(t, hostConfig.AutoRemove)
+			assert.Equal(t, binds, hostConfig.Binds)
+			assert.Equal(t, mounts, hostConfig.Mounts)
 		})
 
 		t.Run("should not set port bindings", func(t *testing.T) {
 			t.Parallel()
 
 			source := modelfixture.Container()
-			hostConfig := buildOrchestratorHostConfig(nil, source)
+			hostConfig := buildOrchestratorHostConfig(nil, nil, source)
 
 			assert.Nil(t, hostConfig.PortBindings)
 		})
@@ -628,106 +241,9 @@ func TestEphemeralOrchestrator(t *testing.T) {
 			t.Parallel()
 
 			source := modelfixture.Container()
-			hostConfig := buildOrchestratorHostConfig(nil, source)
+			hostConfig := buildOrchestratorHostConfig(nil, nil, source)
 
 			assert.Empty(t, hostConfig.RestartPolicy.Name)
-		})
-
-		t.Run("connConfig is nil", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should return empty binds", func(t *testing.T) {
-				t.Parallel()
-
-				source := modelfixture.Container()
-				hostConfig := buildOrchestratorHostConfig(nil, source)
-
-				assert.Empty(t, hostConfig.Binds)
-			})
-		})
-
-		t.Run("connection is remote", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should have empty binds", func(t *testing.T) {
-				t.Parallel()
-
-				connConfig := &dockerConnectionConfig{
-					Host:    "tcp://remote:2375",
-					IsLocal: false,
-				}
-				source := modelfixture.Container()
-				hostConfig := buildOrchestratorHostConfig(connConfig, source)
-
-				assert.Empty(t, hostConfig.Binds)
-				assert.True(t, hostConfig.AutoRemove)
-			})
-		})
-
-		t.Run("connection is local", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should include socket bind", func(t *testing.T) {
-				t.Parallel()
-
-				connConfig := &dockerConnectionConfig{
-					Host:       "unix:///custom/docker.sock",
-					IsLocal:    true,
-					SocketBind: "/custom/docker.sock:/var/run/docker.sock",
-				}
-				source := modelfixture.Container()
-				hostConfig := buildOrchestratorHostConfig(connConfig, source)
-
-				assert.Equal(t, []string{"/custom/docker.sock:/var/run/docker.sock"}, hostConfig.Binds)
-			})
-		})
-
-		t.Run("TLS cert binds are present", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should include TLS cert binds alongside socket bind", func(t *testing.T) {
-				t.Parallel()
-
-				connConfig := &dockerConnectionConfig{
-					Host:       "unix:///var/run/docker.sock",
-					IsLocal:    true,
-					SocketBind: "/var/run/docker.sock:/var/run/docker.sock",
-					CertBinds: []string{
-						"/host/certs:/certs/ca.pem",
-						"/host/certs:/certs/cert.pem",
-					},
-				}
-				source := modelfixture.Container()
-				hostConfig := buildOrchestratorHostConfig(connConfig, source)
-
-				require.Len(t, hostConfig.Binds, 3)
-				assert.Contains(t, hostConfig.Binds, "/var/run/docker.sock:/var/run/docker.sock")
-				assert.Contains(t, hostConfig.Binds, "/host/certs:/certs/ca.pem")
-				assert.Contains(t, hostConfig.Binds, "/host/certs:/certs/cert.pem")
-			})
-		})
-
-		t.Run("TLS cert binds are present on remote connection", func(t *testing.T) {
-			t.Parallel()
-
-			t.Run("should include cert binds without socket bind", func(t *testing.T) {
-				t.Parallel()
-
-				connConfig := &dockerConnectionConfig{
-					Host:      "tcp://remote:2376",
-					IsLocal:   false,
-					TLSVerify: "1",
-					CertPath:  "/certs",
-					CertBinds: []string{
-						"/host/certs:/certs",
-					},
-				}
-				source := modelfixture.Container()
-				hostConfig := buildOrchestratorHostConfig(connConfig, source)
-
-				assert.Equal(t, []string{"/host/certs:/certs"}, hostConfig.Binds)
-				assert.True(t, hostConfig.AutoRemove)
-			})
 		})
 
 		t.Run("source container has a network mode", func(t *testing.T) {
@@ -737,9 +253,57 @@ func TestEphemeralOrchestrator(t *testing.T) {
 				t.Parallel()
 
 				source := modelfixture.Container(containerfixture.WithNetworkMode("host"))
-				hostConfig := buildOrchestratorHostConfig(nil, source)
+				hostConfig := buildOrchestratorHostConfig(nil, nil, source)
 
 				assert.Equal(t, dockerContainer.NetworkMode("host"), hostConfig.NetworkMode)
+			})
+		})
+
+		t.Run("source container reaches the daemon with custom settings", func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("should inherit its host entries, DNS, security and user namespace settings", func(t *testing.T) {
+				t.Parallel()
+
+				dns := []netip.Addr{netip.MustParseAddr("192.0.2.53")}
+				source := modelfixture.Container(func(c *dockerContainer.InspectResponse, _ *dockerImage.InspectResponse) {
+					c.HostConfig.ExtraHosts = []string{"dockerhost:host-gateway"}
+					c.HostConfig.DNS = dns
+					c.HostConfig.DNSSearch = []string{"example.com"}
+					c.HostConfig.DNSOptions = []string{"ndots:2"}
+					c.HostConfig.SecurityOpt = []string{"label=disable"}
+					c.HostConfig.UsernsMode = "host"
+				})
+				hostConfig := buildOrchestratorHostConfig(nil, nil, source)
+
+				assert.Equal(t, []string{"dockerhost:host-gateway"}, hostConfig.ExtraHosts)
+				assert.Equal(t, dns, hostConfig.DNS)
+				assert.Equal(t, []string{"example.com"}, hostConfig.DNSSearch)
+				assert.Equal(t, []string{"ndots:2"}, hostConfig.DNSOptions)
+				assert.Equal(t, []string{"label=disable"}, hostConfig.SecurityOpt)
+				assert.Equal(t, dockerContainer.UsernsMode("host"), hostConfig.UsernsMode)
+			})
+		})
+
+		t.Run("source container has a log driver", func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("should inherit it with its options", func(t *testing.T) {
+				t.Parallel()
+
+				logConfig := dockerContainer.LogConfig{Type: "local", Config: map[string]string{"max-size": "10m"}}
+				source := modelfixture.Container(containerfixture.WithLogConfig(logConfig))
+				hostConfig := buildOrchestratorHostConfig(nil, nil, source)
+
+				assert.Equal(t, logConfig, hostConfig.LogConfig)
+			})
+
+			t.Run("should use the daemon's default without one", func(t *testing.T) {
+				t.Parallel()
+
+				hostConfig := buildOrchestratorHostConfig(nil, nil, modelfixture.Container())
+
+				assert.Empty(t, hostConfig.LogConfig.Type)
 			})
 		})
 	})
@@ -778,7 +342,7 @@ func TestEphemeralOrchestrator(t *testing.T) {
 					Return(dockerClient.ContainerStartResult{}, nil).Once()
 
 				orchestratorID, err := CreateOrchestrator(
-					newTestLogger(t), t.Context(), api, newSource(), "watchtower:v2", "chain1", false,
+					newTestLogger(t), t.Context(), api, newSource(), "watchtower:v2", "chain1", false, Settings{},
 				)
 
 				require.NoError(t, err)
@@ -800,7 +364,7 @@ func TestEphemeralOrchestrator(t *testing.T) {
 				log, buf := logcapture.NewJSON(zerolog.InfoLevel)
 
 				orchestratorID, err := CreateOrchestrator(
-					log, t.Context(), api, newSource(), "watchtower:v2", "chain1", false,
+					log, t.Context(), api, newSource(), "watchtower:v2", "chain1", false, Settings{},
 				)
 
 				require.ErrorIs(t, err, errEphemeralCreateFailed)
@@ -840,7 +404,7 @@ func TestEphemeralOrchestrator(t *testing.T) {
 				log, buf := logcapture.NewJSON(zerolog.InfoLevel)
 
 				orchestratorID, err := CreateOrchestrator(
-					log, ctx, api, newSource(), "watchtower:v2", "chain1", false,
+					log, ctx, api, newSource(), "watchtower:v2", "chain1", false, Settings{},
 				)
 
 				require.ErrorIs(t, err, errEphemeralStartFailed)
@@ -871,7 +435,7 @@ func TestEphemeralOrchestrator(t *testing.T) {
 
 				log, buf := logcapture.NewJSON(zerolog.InfoLevel)
 
-				_, err := CreateOrchestrator(log, t.Context(), api, newSource(), "watchtower:v2", "chain1", false)
+				_, err := CreateOrchestrator(log, t.Context(), api, newSource(), "watchtower:v2", "chain1", false, Settings{})
 				require.ErrorIs(t, err, errEphemeralStartFailed)
 
 				assert.Equal(t, []cleanupEntry{{
@@ -993,7 +557,7 @@ func TestEphemeralOrchestrator(t *testing.T) {
 					log, buf := logcapture.NewJSON(zerolog.InfoLevel)
 
 					orchestratorID, err := CreateOrchestrator(
-						log, t.Context(), api, newSource(), "watchtower:v2", "chain1", false,
+						log, t.Context(), api, newSource(), "watchtower:v2", "chain1", false, Settings{},
 					)
 
 					// The caller reports the outcome, so nothing is logged above
@@ -1016,34 +580,256 @@ func TestEphemeralOrchestrator(t *testing.T) {
 	})
 }
 
-// TestCreateOrchestrator_logsForwardedTLSVerify verifies that the connection
-// debug line shows the DOCKER_TLS_VERIFY value the orchestrator receives. The
-// orchestrator reads that value as a boolean, so a false value such as "0"
-// must not be shown as verification turned on. An unset value is logged as
-// empty and is not forwarded.
-func TestCreateOrchestrator_logsForwardedTLSVerify(t *testing.T) {
+// TestCreateOrchestrator_connectsNetworks verifies that the orchestrator joins
+// the source container's networks that the create left out before it starts,
+// with their gateway priorities but without the addresses and aliases the
+// running source container holds, and that a failed connection removes it.
+func TestCreateOrchestrator_connectsNetworks(t *testing.T) {
 	t.Parallel()
 
-	// connectionEntry is the debug line that describes the forwarded
-	// connection. TLSVerify is a pointer so a missing field fails the check.
-	type connectionEntry struct {
-		Message   string  `json:"message"`
-		TLSVerify *string `json:"tls_verify"`
-	}
+	const orchestratorID = "orchestrator-net"
+
+	serverError := errors.New("Error response from daemon: internal server error")
 
 	tests := []struct {
 		name string
-		env  []string
-		// want is the logged value.
-		want string
-		// wantEnv is the DOCKER_TLS_VERIFY entry forwarded to the orchestrator.
-		// Empty when none is forwarded.
-		wantEnv string
+		// source configures the Watchtower container the update replaces.
+		source []containerfixture.Update
+		// inspectErr fails the inspect of the created orchestrator.
+		inspectErr error
+		// createEndpoints holds the endpoints in the orchestrator's create
+		// request.
+		createEndpoints map[string]*dockerNetwork.EndpointSettings
+		// joined lists the networks the create joined. A case that lists
+		// them or fails the inspect expects an inspect of the orchestrator.
+		joined []string
+		// connects lists the networks connected after the create, in order.
+		connects []string
+		// connectEndpoints holds the endpoint settings of each connection that
+		// has any.
+		connectEndpoints map[string]*dockerNetwork.EndpointSettings
+		// connectErr fails the last connection.
+		connectErr error
+		wantErr    error
 	}{
-		{name: "false as 0", env: []string{"DOCKER_TLS_VERIFY=0"}, want: "0", wantEnv: "DOCKER_TLS_VERIFY=0"},
-		{name: "false as a word", env: []string{"DOCKER_TLS_VERIFY=false"}, want: "false", wantEnv: "DOCKER_TLS_VERIFY=false"},
-		{name: "true", env: []string{"DOCKER_TLS_VERIFY=1"}, want: "1", wantEnv: "DOCKER_TLS_VERIFY=1"},
-		{name: "unset", env: nil, want: "", wantEnv: ""},
+		{
+			name: "joins the networks the create left out",
+			source: []containerfixture.Update{
+				containerfixture.WithNetworkMode("frontnet"),
+				containerfixture.WithNetworks("frontnet", "proxynet", "backnet"),
+			},
+			joined:   []string{"frontnet"},
+			connects: []string{"backnet", "proxynet"},
+		},
+		{
+			// The priorities differ, so a network given another network's
+			// priority fails the case.
+			name: "keeps each network's gateway priority",
+			source: []containerfixture.Update{
+				containerfixture.WithNetworkMode("frontnet"),
+				containerfixture.WithNetworkSettings(map[string]*dockerNetwork.EndpointSettings{
+					"frontnet": {GwPriority: 5, Aliases: []string{"watchtower"}},
+					"proxynet": {GwPriority: 10, Aliases: []string{"watchtower"}},
+					"backnet":  {},
+				}),
+			},
+			createEndpoints: map[string]*dockerNetwork.EndpointSettings{"frontnet": {GwPriority: 5}},
+			joined:          []string{"frontnet"},
+			connects:        []string{"backnet", "proxynet"},
+			connectEndpoints: map[string]*dockerNetwork.EndpointSettings{
+				"proxynet": {GwPriority: 10},
+			},
+		},
+		{
+			// Docker keeps a network given by ID as the ID in the network mode.
+			name: "keeps the gateway priority of a network mode given by ID",
+			source: []containerfixture.Update{
+				containerfixture.WithNetworkMode("0bc8b0ec1c8f915c2fddce8da9524fbb78948b9a5e0d835f0e647c2d2ceb23e5"),
+				containerfixture.WithNetworkSettings(map[string]*dockerNetwork.EndpointSettings{
+					"frontnet": {NetworkID: "0bc8b0ec1c8f915c2fddce8da9524fbb78948b9a5e0d835f0e647c2d2ceb23e5", GwPriority: 5},
+					"proxynet": {NetworkID: "7d2e41a9f310a6b3c58e0f2d9147b6c3e8a05f9d2c71b4e6a3f8d0c5b29e7a14", GwPriority: 10},
+				}),
+			},
+			createEndpoints: map[string]*dockerNetwork.EndpointSettings{"0bc8b0ec1c8f915c2fddce8da9524fbb78948b9a5e0d835f0e647c2d2ceb23e5": {GwPriority: 5}},
+			joined:          []string{"frontnet"},
+			connects:        []string{"proxynet"},
+			connectEndpoints: map[string]*dockerNetwork.EndpointSettings{
+				"proxynet": {GwPriority: 10},
+			},
+		},
+		{
+			name: "connects nothing when the create joined every network",
+			source: []containerfixture.Update{
+				containerfixture.WithNetworkMode("default"),
+				containerfixture.WithNetworks("bridge"),
+			},
+			joined: []string{"bridge"},
+		},
+		{
+			name:   "has no networks to join",
+			source: []containerfixture.Update{containerfixture.WithNetworkMode("frontnet")},
+		},
+		{
+			// Podman reports the networks of the container whose namespace
+			// the source joins.
+			name: "source joins another container's network",
+			source: []containerfixture.Update{
+				containerfixture.WithNetworkMode("container:vpn"),
+				containerfixture.WithNetworks("frontnet", "proxynet"),
+			},
+		},
+		{
+			name: "removes the orchestrator when it cannot be inspected",
+			source: []containerfixture.Update{
+				containerfixture.WithNetworkMode("frontnet"),
+				containerfixture.WithNetworks("frontnet", "proxynet"),
+			},
+			inspectErr: serverError,
+			wantErr:    errEphemeralInspectFailed,
+		},
+		{
+			name: "removes the orchestrator when a network cannot be connected",
+			source: []containerfixture.Update{
+				containerfixture.WithNetworkMode("frontnet"),
+				containerfixture.WithNetworks("frontnet", "proxynet"),
+			},
+			joined:     []string{"frontnet"},
+			connects:   []string{"proxynet"},
+			connectErr: serverError,
+			wantErr:    errEphemeralNetworkFailed,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			source := modelfixture.Container(append([]containerfixture.Update{
+				containerfixture.WithID("source123"),
+				containerfixture.WithName("watchtower-source"),
+				containerfixture.WithImageName("watchtower:latest"),
+			}, tt.source...)...)
+
+			api := mockContainer.NewMockAPIClient(t)
+			calls := []*mock.Call{
+				api.EXPECT().ContainerCreate(mock.Anything, mock.MatchedBy(
+					func(options dockerClient.ContainerCreateOptions) bool {
+						return assert.ObjectsAreEqual(tt.createEndpoints, options.NetworkingConfig.EndpointsConfig)
+					},
+				)).Return(dockerClient.ContainerCreateResult{ID: orchestratorID}, nil).Once(),
+			}
+
+			if tt.joined != nil || tt.inspectErr != nil {
+				created := dockerClient.ContainerInspectResult{}
+				created.Container.NetworkSettings = &dockerContainer.NetworkSettings{
+					Networks: make(map[string]*dockerNetwork.EndpointSettings),
+				}
+
+				for _, name := range tt.joined {
+					created.Container.NetworkSettings.Networks[name] = &dockerNetwork.EndpointSettings{}
+				}
+
+				calls = append(calls, api.EXPECT().
+					ContainerInspect(mock.Anything, orchestratorID, dockerClient.ContainerInspectOptions{}).
+					Return(created, tt.inspectErr).Once())
+			}
+
+			for i, name := range tt.connects {
+				var err error
+				if i == len(tt.connects)-1 {
+					err = tt.connectErr
+				}
+
+				calls = append(calls, api.EXPECT().
+					NetworkConnect(mock.Anything, name, dockerClient.NetworkConnectOptions{
+						Container:      orchestratorID,
+						EndpointConfig: tt.connectEndpoints[name],
+					}).
+					Return(dockerClient.NetworkConnectResult{}, err).Once())
+			}
+
+			if tt.wantErr == nil {
+				calls = append(calls, api.EXPECT().
+					ContainerStart(mock.Anything, orchestratorID, dockerClient.ContainerStartOptions{}).
+					Return(dockerClient.ContainerStartResult{}, nil).Once())
+			} else {
+				calls = append(calls, api.EXPECT().
+					ContainerRemove(mock.Anything, orchestratorID, dockerClient.ContainerRemoveOptions{Force: true}).
+					Return(dockerClient.ContainerRemoveResult{}, nil).Once())
+			}
+
+			mock.InOrder(calls...)
+
+			gotID, err := CreateOrchestrator(
+				newTestLogger(t), t.Context(), api, source, "watchtower:v2", "chain1", false, Settings{},
+			)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.ErrorIs(t, err, serverError)
+				assert.Empty(t, gotID)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, container.ContainerID(orchestratorID), gotID)
+		})
+	}
+}
+
+// TestCreateOrchestrator_forwardsDockerSettings verifies that the orchestrator
+// receives the old instance's resolved Docker settings, which also hold
+// values given as command-line flags, rather than the source container's
+// environment, and that it gets the mounts those settings need.
+func TestCreateOrchestrator_forwardsDockerSettings(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		docker dockerConfig.Docker
+		// The source container's environment, working directory, and binds.
+		env        []string
+		workingDir string
+		binds      []string
+		// wantEnv lists every Docker connection variable the orchestrator gets.
+		wantEnv   []string
+		wantBinds []string
+	}{
+		{
+			name:      "a host given as a flag replaces the source environment",
+			docker:    dockerConfig.Docker{Host: "tcp://socket-proxy:2375"},
+			env:       []string{"DOCKER_HOST=unix:///var/run/docker.sock"},
+			binds:     []string{"/var/run/docker.sock:/var/run/docker.sock"},
+			wantEnv:   []string{"DOCKER_HOST=tcp://socket-proxy:2375"},
+			wantBinds: nil,
+		},
+		{
+			name:      "TLS verification off is left out",
+			docker:    dockerConfig.Docker{Host: "tcp://docker.example.com:2376", CertPath: "/certs"},
+			env:       []string{"DOCKER_TLS_VERIFY=1"},
+			binds:     []string{"/srv/certs:/certs"},
+			wantEnv:   []string{"DOCKER_HOST=tcp://docker.example.com:2376", "DOCKER_TLS=1", "DOCKER_CERT_PATH=/certs"},
+			wantBinds: []string{"/srv/certs:/certs"},
+		},
+		{
+			name:       "a relative certificate path is resolved against the working directory",
+			docker:     dockerConfig.Docker{Host: "tcp://docker.example.com:2376", CertPath: "certs", TLSVerify: true},
+			workingDir: "/watchtower",
+			binds:      []string{"/srv/certs:/watchtower/certs", "/srv/other:/certs"},
+			wantEnv: []string{
+				"DOCKER_HOST=tcp://docker.example.com:2376", "DOCKER_TLS=1", "DOCKER_TLS_VERIFY=1",
+				"DOCKER_CERT_PATH=/watchtower/certs",
+			},
+			wantBinds: []string{"/srv/certs:/watchtower/certs"},
+		},
+		{
+			name:      "a relative certificate path without a working directory starts at the root",
+			docker:    dockerConfig.Docker{Host: "tcp://docker.example.com:2376", CertPath: "certs"},
+			binds:     []string{"/srv/certs:/certs"},
+			wantEnv:   []string{"DOCKER_HOST=tcp://docker.example.com:2376", "DOCKER_TLS=1", "DOCKER_CERT_PATH=/certs"},
+			wantBinds: []string{"/srv/certs:/certs"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1064,143 +850,219 @@ func TestCreateOrchestrator_logsForwardedTLSVerify(t *testing.T) {
 				containerfixture.WithName("watchtower-source"),
 				containerfixture.WithImageName("watchtower:latest"),
 				containerfixture.WithEnv(tt.env),
+				containerfixture.WithWorkingDir(tt.workingDir),
+				containerfixture.WithBinds(tt.binds),
 			)
 
-			log, buf := logcapture.NewJSON(zerolog.DebugLevel)
-
-			_, err := CreateOrchestrator(log, t.Context(), api, source, "watchtower:v2", "chain1", false)
+			_, err := CreateOrchestrator(newTestLogger(t), t.Context(), api, source, "watchtower:v2", "chain1", false,
+				Settings{Docker: tt.docker})
 			require.NoError(t, err)
 
 			require.NotNil(t, created.Config)
+			require.NotNil(t, created.HostConfig)
 
-			// Every forwarded DOCKER_TLS_VERIFY entry is compared, so a duplicate
-			// or conflicting entry fails as well.
-			var wantEntries, gotEntries []string
-			if tt.wantEnv != "" {
-				wantEntries = []string{tt.wantEnv}
-			}
+			// Comparing the whole list catches a duplicate or a value copied from
+			// the source environment.
+			var gotEnv []string
 
 			for _, entry := range created.Config.Env {
-				if key, _, _ := strings.Cut(entry, "="); key == "DOCKER_TLS_VERIFY" {
-					gotEntries = append(gotEntries, entry)
+				if strings.HasPrefix(entry, "DOCKER_") {
+					gotEnv = append(gotEnv, entry)
 				}
 			}
 
-			assert.Equal(t, wantEntries, gotEntries)
-
-			var got []string
-
-			for _, entry := range logcapture.Entries[connectionEntry](t, buf.String()) {
-				if entry.Message != "Extracted Docker connection configuration" {
-					continue
-				}
-
-				require.NotNil(t, entry.TLSVerify, "the debug line has no tls_verify field")
-
-				got = append(got, *entry.TLSVerify)
-			}
-
-			assert.Equal(t, []string{tt.want}, got)
+			assert.ElementsMatch(t, tt.wantEnv, gotEnv)
+			assert.Equal(t, tt.wantBinds, created.HostConfig.Binds)
 		})
 	}
 }
 
-// TestExtractDockerConnectionConfig_DockerHostSocket verifies that the
-// orchestrator mounts the socket the source container's DOCKER_HOST names, so
-// the forwarded DOCKER_HOST reaches the daemon, and that a remote DOCKER_HOST
-// mounts no socket whatever the case of its scheme.
-func TestExtractDockerConnectionConfig_DockerHostSocket(t *testing.T) {
+// TestConnectionMounts verifies the mounts the orchestrator needs to connect to
+// the daemon that the Docker settings name. The orchestrator must mount a local
+// socket at the path the forwarded host names, and it mounts the source
+// container's mounts of ca.pem, cert.pem and key.pem whenever the settings
+// include a certificate path.
+// The source container's bind strings and its bind and named volume mount
+// specifications both count. The orchestrator gets each in the form the source
+// container declares it.
+func TestConnectionMounts(t *testing.T) {
 	t.Parallel()
 
+	// defaultSocket is the socket an empty host connects through on this
+	// platform.
+	defaultSocket, _ := dockerConfig.Docker{}.SocketPath()
+
 	tests := []struct {
-		name      string
-		host      string
-		binds     []string
-		wantLocal bool
-		wantBind  string
+		name   string
+		docker dockerConfig.Docker
+		binds  []string
+		mounts []dockerMount.Mount
+		// want lists the orchestrator's bind strings, and wantMounts its
+		// mount specifications.
+		want       []string
+		wantMounts []dockerMount.Mount
 	}{
 		{
-			name:      "socket proxy mounted at the DOCKER_HOST path",
-			host:      "unix:///run/proxy/proxy.sock",
-			binds:     []string{"/srv/proxy/proxy.sock:/run/proxy/proxy.sock", "/var/run/docker.sock:/var/run/docker.sock"},
-			wantLocal: true,
-			wantBind:  "/srv/proxy/proxy.sock:/run/proxy/proxy.sock",
+			name:   "default socket mounted from another host path",
+			docker: dockerConfig.Docker{Host: "unix:///var/run/docker.sock"},
+			binds:  []string{"/custom/docker.sock:/var/run/docker.sock", "/data:/data"},
+			want:   []string{"/custom/docker.sock:/var/run/docker.sock"},
 		},
 		{
-			name:      "Docker socket mounted at a custom DOCKER_HOST path",
-			host:      "unix:///var/run/host-docker.sock",
-			binds:     []string{"/var/run/docker.sock:/var/run/host-docker.sock:ro"},
-			wantLocal: true,
-			wantBind:  "/var/run/docker.sock:/var/run/host-docker.sock:ro",
+			name:   "default socket without a mount keeps its own path",
+			docker: dockerConfig.Docker{Host: "unix:///var/run/docker.sock"},
+			want:   []string{"/var/run/docker.sock:/var/run/docker.sock"},
 		},
 		{
-			name:      "DOCKER_HOST socket without a mount keeps its own path",
-			host:      "unix:///run/custom.sock",
-			binds:     []string{"/data:/data"},
-			wantLocal: true,
-			wantBind:  "/run/custom.sock:/run/custom.sock",
+			name:   "empty host uses the Docker SDK's default socket",
+			docker: dockerConfig.Docker{},
+			want:   []string{defaultSocket + ":" + defaultSocket},
 		},
 		{
-			name:      "DOCKER_HOST path that another mount only names on the host side",
-			host:      "unix:///custom/docker.sock",
-			binds:     []string{"/custom/docker.sock:/var/run/docker.sock"},
-			wantLocal: true,
-			wantBind:  "/custom/docker.sock:/custom/docker.sock",
+			name:   "socket proxy mounted at the host path",
+			docker: dockerConfig.Docker{Host: "unix:///run/proxy/proxy.sock"},
+			binds:  []string{"/srv/proxy/proxy.sock:/run/proxy/proxy.sock", "/var/run/docker.sock:/var/run/docker.sock"},
+			want:   []string{"/srv/proxy/proxy.sock:/run/proxy/proxy.sock"},
 		},
 		{
-			name:      "socket mounted through its directory",
-			host:      "unix:///run/proxy/proxy.sock",
-			binds:     []string{"/srv/proxy:/run/proxy"},
-			wantLocal: true,
-			wantBind:  "/srv/proxy:/run/proxy",
+			name:   "Docker socket mounted at a custom host path",
+			docker: dockerConfig.Docker{Host: "unix:///var/run/host-docker.sock"},
+			binds:  []string{"/var/run/docker.sock:/var/run/host-docker.sock:ro"},
+			want:   []string{"/var/run/docker.sock:/var/run/host-docker.sock:ro"},
 		},
 		{
-			name:      "socket mounted through a named volume",
-			host:      "unix:///run/proxy/proxy.sock",
-			binds:     []string{"proxyvol:/run/proxy:ro"},
-			wantLocal: true,
-			wantBind:  "proxyvol:/run/proxy:ro",
+			name:   "socket without a mount keeps its own path",
+			docker: dockerConfig.Docker{Host: "unix:///run/custom.sock"},
+			binds:  []string{"/data:/data"},
+			want:   []string{"/run/custom.sock:/run/custom.sock"},
 		},
 		{
-			name:      "the most specific mount wins",
-			host:      "unix:///run/proxy/proxy.sock",
-			binds:     []string{"/srv:/run", "/srv/proxy/proxy.sock:/run/proxy/proxy.sock", "/srv/proxy:/run/proxy"},
-			wantLocal: true,
-			wantBind:  "/srv/proxy/proxy.sock:/run/proxy/proxy.sock",
+			name:   "socket path that another mount only names on the host side",
+			docker: dockerConfig.Docker{Host: "unix:///custom/docker.sock"},
+			binds:  []string{"/custom/docker.sock:/var/run/docker.sock"},
+			want:   []string{"/custom/docker.sock:/custom/docker.sock"},
 		},
 		{
-			name:      "a sibling path with the same prefix is not a parent",
-			host:      "unix:///run/proxy/proxy.sock",
-			binds:     []string{"/srv/prox:/run/prox"},
-			wantLocal: true,
-			wantBind:  "/run/proxy/proxy.sock:/run/proxy/proxy.sock",
+			name:   "socket mounted through its directory",
+			docker: dockerConfig.Docker{Host: "unix:///run/proxy/proxy.sock"},
+			binds:  []string{"/srv/proxy:/run/proxy"},
+			want:   []string{"/srv/proxy:/run/proxy"},
 		},
 		{
-			name:      "uppercase unix scheme",
-			host:      "UNIX:///run/custom.sock",
-			wantLocal: true,
-			wantBind:  "/run/custom.sock:/run/custom.sock",
+			name:   "socket mounted through a named volume",
+			docker: dockerConfig.Docker{Host: "unix:///run/proxy/proxy.sock"},
+			binds:  []string{"proxyvol:/run/proxy:ro"},
+			want:   []string{"proxyvol:/run/proxy:ro"},
 		},
 		{
-			name:      "redundant path elements in DOCKER_HOST",
-			host:      "unix:///run//proxy/./proxy.sock",
-			binds:     []string{"/srv/proxy:/run/proxy"},
-			wantLocal: true,
-			wantBind:  "/srv/proxy:/run/proxy",
+			name:   "the most specific mount wins",
+			docker: dockerConfig.Docker{Host: "unix:///run/proxy/proxy.sock"},
+			binds:  []string{"/srv:/run", "/srv/proxy/proxy.sock:/run/proxy/proxy.sock", "/srv/proxy:/run/proxy"},
+			want:   []string{"/srv/proxy/proxy.sock:/run/proxy/proxy.sock"},
 		},
 		{
-			name:      "mixed-case npipe scheme",
-			host:      "NPipe:////./pipe/docker_engine",
-			binds:     []string{"//./pipe/docker_engine://./pipe/docker_engine"},
-			wantLocal: true,
-			wantBind:  "//./pipe/docker_engine://./pipe/docker_engine",
+			name:   "a sibling path with the same prefix is not a parent",
+			docker: dockerConfig.Docker{Host: "unix:///run/proxy/proxy.sock"},
+			binds:  []string{"/srv/prox:/run/prox"},
+			want:   []string{"/run/proxy/proxy.sock:/run/proxy/proxy.sock"},
 		},
 		{
-			name:      "uppercase tcp scheme is remote",
-			host:      "TCP://docker.example.com:2375",
-			binds:     []string{"/var/run/docker.sock:/var/run/docker.sock"},
-			wantLocal: false,
-			wantBind:  "",
+			name:   "redundant path elements in the host",
+			docker: dockerConfig.Docker{Host: "unix:///run//proxy/./proxy.sock"},
+			binds:  []string{"/srv/proxy:/run/proxy"},
+			want:   []string{"/srv/proxy:/run/proxy"},
+		},
+		{
+			name:   "named pipe",
+			docker: dockerConfig.Docker{Host: "npipe:////./pipe/docker_engine"},
+			binds:  []string{"//./pipe/docker_engine://./pipe/docker_engine"},
+			want:   []string{"//./pipe/docker_engine://./pipe/docker_engine"},
+		},
+		{
+			name:   "remote TCP daemon mounts nothing",
+			docker: dockerConfig.Docker{Host: "tcp://docker.example.com:2375"},
+			binds:  []string{"/var/run/docker.sock:/var/run/docker.sock"},
+			want:   nil,
+		},
+		{
+			name:   "SSH daemon mounts nothing",
+			docker: dockerConfig.Docker{Host: "ssh://user@docker.example.com"},
+			want:   nil,
+		},
+		{
+			name:   "remote TLS daemon mounts its certificates",
+			docker: dockerConfig.Docker{Host: "tcp://docker.example.com:2376", CertPath: "/certs", TLSVerify: true},
+			binds:  []string{"/srv/certs:/certs", "/var/run/docker.sock:/var/run/docker.sock"},
+			want:   []string{"/srv/certs:/certs"},
+		},
+		{
+			name:   "local socket with a certificate path mounts both",
+			docker: dockerConfig.Docker{Host: "unix:///var/run/docker.sock", CertPath: "/certs"},
+			binds:  []string{"/srv/certs:/certs", "/var/run/docker.sock:/var/run/docker.sock"},
+			want:   []string{"/var/run/docker.sock:/var/run/docker.sock", "/srv/certs:/certs"},
+		},
+		{
+			name:   "certificates mounted through a parent directory",
+			docker: dockerConfig.Docker{Host: "tcp://docker.example.com:2376", CertPath: "/config/certs", TLSVerify: true},
+			binds:  []string{"/srv/watchtower:/config", "/data:/data"},
+			want:   []string{"/srv/watchtower:/config"},
+		},
+		{
+			name:   "one mount providing the socket and the certificates is mounted once",
+			docker: dockerConfig.Docker{Host: "unix:///run/docker/docker.sock", CertPath: "/run/docker"},
+			binds:  []string{"/srv/docker:/run/docker"},
+			want:   []string{"/srv/docker:/run/docker"},
+		},
+		{
+			name:       "socket mounted through a bind mount specification",
+			docker:     dockerConfig.Docker{Host: "unix:///var/run/docker.sock"},
+			mounts:     []dockerMount.Mount{{Type: dockerMount.TypeBind, Source: "/run/custom.sock", Target: "/var/run/docker.sock"}},
+			want:       nil,
+			wantMounts: []dockerMount.Mount{{Type: dockerMount.TypeBind, Source: "/run/custom.sock", Target: "/var/run/docker.sock"}},
+		},
+		{
+			name:       "socket proxy shared through a named volume",
+			docker:     dockerConfig.Docker{Host: "unix:///run/proxy/proxy.sock"},
+			mounts:     []dockerMount.Mount{{Type: dockerMount.TypeVolume, Source: "proxyvol", Target: "/run/proxy", ReadOnly: true}},
+			want:       nil,
+			wantMounts: []dockerMount.Mount{{Type: dockerMount.TypeVolume, Source: "proxyvol", Target: "/run/proxy", ReadOnly: true}},
+		},
+		{
+			name:       "a mount specification more specific than a bind string wins",
+			docker:     dockerConfig.Docker{Host: "unix:///run/proxy/proxy.sock"},
+			binds:      []string{"/srv:/run"},
+			mounts:     []dockerMount.Mount{{Type: dockerMount.TypeBind, Source: "/srv/proxy/proxy.sock", Target: "/run/proxy/proxy.sock"}},
+			want:       nil,
+			wantMounts: []dockerMount.Mount{{Type: dockerMount.TypeBind, Source: "/srv/proxy/proxy.sock", Target: "/run/proxy/proxy.sock"}},
+		},
+		{
+			name:   "anonymous volumes and tmpfs mounts provide nothing",
+			docker: dockerConfig.Docker{Host: "unix:///run/proxy/proxy.sock"},
+			mounts: []dockerMount.Mount{
+				{Type: dockerMount.TypeVolume, Source: "", Target: "/run/proxy"},
+				{Type: dockerMount.TypeTmpfs, Target: "/run"},
+			},
+			want:       []string{"/run/proxy/proxy.sock:/run/proxy/proxy.sock"},
+			wantMounts: nil,
+		},
+		{
+			name:       "certificates mounted through a bind mount specification",
+			docker:     dockerConfig.Docker{Host: "tcp://docker.example.com:2376", CertPath: "/certs", TLSVerify: true},
+			mounts:     []dockerMount.Mount{{Type: dockerMount.TypeBind, Source: "/srv/certs", Target: "/certs", ReadOnly: true}},
+			want:       nil,
+			wantMounts: []dockerMount.Mount{{Type: dockerMount.TypeBind, Source: "/srv/certs", Target: "/certs", ReadOnly: true}},
+		},
+		{
+			name:   "unrelated certificate files and subdirectories are left out",
+			docker: dockerConfig.Docker{Host: "tcp://docker.example.com:2376", CertPath: "/certs", TLSVerify: true},
+			binds:  []string{"/srv/certs:/certs", "/etc/ssl/ca.pem:/etc/ssl/ca.pem", "/srv/extra:/certs/extra"},
+			want:   []string{"/srv/certs:/certs"},
+		},
+		{
+			name:   "a file mount inside the certificate directory is added to the directory",
+			docker: dockerConfig.Docker{Host: "tcp://docker.example.com:2376", CertPath: "/certs", TLSVerify: true},
+			binds:  []string{"/vault/key.pem:/certs/key.pem", "/srv/certs:/certs"},
+			want:   []string{"/srv/certs:/certs", "/vault/key.pem:/certs/key.pem"},
 		},
 	}
 
@@ -1211,14 +1073,12 @@ func TestExtractDockerConnectionConfig_DockerHostSocket(t *testing.T) {
 			source := modelfixture.Container(
 				containerfixture.WithID("source"),
 				containerfixture.WithName("watchtower"),
-				containerfixture.WithEnv([]string{"DOCKER_HOST=" + tt.host}),
 				containerfixture.WithBinds(tt.binds),
+				containerfixture.WithMounts(tt.mounts),
 			)
-
-			config := extractDockerConnectionConfig(source, newTestLogger(t))
-
-			assert.Equal(t, tt.wantLocal, config.IsLocal)
-			assert.Equal(t, tt.wantBind, config.SocketBind)
+			binds, mounts := connectionMounts(tt.docker, source)
+			assert.Equal(t, tt.want, binds)
+			assert.Equal(t, tt.wantMounts, mounts)
 		})
 	}
 }

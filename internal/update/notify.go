@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
 
+	"github.com/nicholas-fedor/watchtower/internal/container"
 	"github.com/nicholas-fedor/watchtower/internal/git"
 	"github.com/nicholas-fedor/watchtower/internal/observability/events"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
@@ -50,7 +52,7 @@ type RunUpdatesWithNotificationsParams struct {
 	// GitClient inspects remotes and clones repositories when the Git watcher is used.
 	GitClient *git.Client
 	// RateLimiter paces the session's registry requests. It must be the limiter
-	// Client uses, so release tag lookups share the client's registry budget.
+	// the check API uses, so both share the process's registry budget.
 	RateLimiter *ratelimit.Limiter
 	// EventBroadcaster publishes SSE events during the update session.
 	EventBroadcaster *events.Broadcaster
@@ -58,12 +60,28 @@ type RunUpdatesWithNotificationsParams struct {
 	// instance's container, after that container's restart policy is disabled.
 	// The caller should stop the process. Nil means the session simply ends.
 	OnOldSelfDetected func()
+	// OnContainerHandled is called with the ID of each container the session
+	// creates, when it creates the container, and of each container in the
+	// session's report, when the session ends. Nil means nobody is told.
+	OnContainerHandled func(containerID container.ContainerID)
 	// Update is the complete update policy for this invocation (filter, cleanup, timeouts, etc.).
 	Update updateParams.Params
 	// NotificationSplitByContainer enables a separate notification for each container.
 	NotificationSplitByContainer bool
 	// NotificationReport enables report-based notification templates.
 	NotificationReport bool
+	// NotificationReportSkipUnchanged skips the grouped report of a session
+	// in which no container needs a notification of its own.
+	NotificationReportSkipUnchanged bool
+}
+
+// creationReporter is a session's Docker client that reports each container
+// it creates, whether or not the session's report lists the container.
+type creationReporter struct {
+	Client
+
+	// report receives the ID of each container the client creates.
+	report func(containerID container.ContainerID)
 }
 
 // reportedError marks an update error whose cause a phase has already logged
@@ -93,6 +111,29 @@ func (e reportedError) Unwrap() error {
 	return e.err
 }
 
+// notificationPass is one category of a session's containers that need a
+// notification of their own, such as the updated containers.
+type notificationPass struct {
+	// include selects the containers of the category that need one. Nil
+	// selects every container.
+	include func(*state.ContainerStatus) bool
+	// category names the category in log lines.
+	category string
+	// reports are the session's containers in the category.
+	reports []*state.ContainerStatus
+}
+
+// notifies reports whether the container needs a notification of its own.
+//
+// Parameters:
+//   - status: A container in the pass's category.
+//
+// Returns:
+//   - bool: True when the pass selects the container.
+func (p notificationPass) notifies(status *state.ContainerStatus) bool {
+	return p.include == nil || p.include(status)
+}
+
 // RunUpdatesWithNotifications runs an update session and reports its results.
 //
 // The session updates the containers that params selects. It sends
@@ -111,8 +152,8 @@ func (e reportedError) Unwrap() error {
 //   - params: The session's dependencies and update policy. params.Logger must be non-nil.
 //
 // Returns:
-//   - *metrics.Metric: The session's counts. Nil when ctx is canceled before
-//     the session has a report.
+//   - *metrics.Metric: The session's counts and changed containers. Nil when
+//     ctx is canceled before the session has a report.
 //
 //nolint:nonamedreturns // The deferred recover sets the result.
 func RunUpdatesWithNotifications(
@@ -162,10 +203,18 @@ func RunUpdatesWithNotifications(
 		})
 	}
 
+	// The caller also learns of the containers the session creates outside
+	// its report, such as an unmonitored container it recreates to reconnect
+	// it to a replacement.
+	client := params.Client
+	if params.OnContainerHandled != nil {
+		client = creationReporter{Client: client, report: params.OnContainerHandled}
+	}
+
 	// Execute the container update operation
 	result, cleanupImageInfosPtr, err := executeUpdate(log,
 		ctx,
-		params.Client,
+		client,
 		updateConfig,
 		params.RateLimiter,
 		params.GitClient,
@@ -187,13 +236,24 @@ func RunUpdatesWithNotifications(
 		return &metrics.Metric{}
 	}
 
-	// Perform image cleanup if enabled. This runs before the result is checked,
-	// so the old images of containers replaced before an update error are
-	// still removed.
+	// A session that ends in an error still reports the containers it got to.
+	// A replacement that Compose created is known only from the report.
+	if params.OnContainerHandled != nil && result != nil {
+		for _, status := range result.All() {
+			params.OnContainerHandled(status.ID())
+
+			if replacement := status.NewContainerID(); replacement != "" {
+				params.OnContainerHandled(replacement)
+			}
+		}
+	}
+
+	// Remove the old images the session marked for cleanup. This runs before
+	// the result is checked, so the old images of containers replaced before
+	// an update error are still removed.
 	cleanedImages := performImageCleanup(log,
 		ctx,
 		params.Client,
-		updateConfig.Cleanup,
 		cleanupImageInfosPtr,
 		updateConfig.DetachedTimeout(),
 	)
@@ -260,17 +320,12 @@ func RunUpdatesWithNotifications(
 	log.Debug().
 		Bool("notification_split_by_container", params.NotificationSplitByContainer).
 		Bool("notification_report", params.NotificationReport).
+		Bool("notification_report_skip_unchanged", params.NotificationReportSkipUnchanged).
 		Bool("notifier_present", params.Notifier != nil).
 		Msg("About to send notifications")
 
 	// Send notifications about update results
-	sendNotifications(log,
-		params.Notifier,
-		send,
-		params.NotificationSplitByContainer,
-		params.NotificationReport,
-		result,
-	)
+	sendNotifications(params, send, result)
 
 	metric = generateAndLogMetric(log, result)
 
@@ -300,8 +355,8 @@ func RunUpdatesWithNotifications(
 //   - send: Sends a report through the session's notification batch. Nil without a notifier.
 //
 // Returns:
-//   - *metrics.Metric: A metric marked as a failed scan, with the counts of the partial report
-//     on error, or zero counts when there is no report. Nil on success.
+//   - *metrics.Metric: Nil on success. On error, a metric marked as a failed scan that holds the
+//     partial report's counts and changed containers, or zero counts without a report.
 func handleUpdateResult(log *zerolog.Logger, result *state.Report, err error, send func(*state.Report)) *metrics.Metric {
 	// Check for errors during update execution
 	if err != nil {
@@ -428,6 +483,30 @@ func publishScanCompleted(broadcaster *events.Broadcaster, data events.ScanCompl
 	})
 }
 
+// CreateContainer creates a container through the wrapped client and reports
+// the ID of the container it created.
+//
+// Parameters:
+//   - ctx: Context for the create call.
+//   - target: The container to create a copy of.
+//   - name: Name of the new container.
+//
+// Returns:
+//   - container.ContainerID: ID of the new container.
+//   - error: The wrapped client's error.
+func (r creationReporter) CreateContainer(
+	ctx context.Context,
+	target *container.Container,
+	name string,
+) (container.ContainerID, error) {
+	containerID, err := r.Client.CreateContainer(ctx, target, name)
+	if err == nil {
+		r.report(containerID)
+	}
+
+	return containerID, err //nolint:wrapcheck // The reporter adds nothing to the client's error.
+}
+
 // executeUpdate performs the container update operation and handles errors.
 //
 // It calls Update with the provided parameters, including the optional Git
@@ -464,10 +543,9 @@ func executeUpdate(
 	return result, cleanupImageInfos, err
 }
 
-// performImageCleanup executes image cleanup if enabled.
+// performImageCleanup removes the old images a session marked for cleanup.
 //
-// It removes old images after updates if the cleanup flag is set. An image
-// that several containers shared is removed once. The returned slice has an
+// An image that several containers shared is removed once. The returned slice has an
 // entry for each of those containers. The image_cleanup event then lists each
 // container that used a removed image.
 // Docker calls use a detached timeout so SIGTERM after a Watchtower self-update
@@ -476,7 +554,6 @@ func executeUpdate(
 // Parameters:
 //   - ctx: Parent session context. Cancellation is detached for Docker calls.
 //   - client: The Docker client instance used for container operations.
-//   - enabled: Whether image cleanup is enabled.
 //   - cleanupImageInfos: Slice of cleaned image info to be removed.
 //   - timeout: Bound for the detached cleanup Docker calls.
 //
@@ -484,11 +561,10 @@ func executeUpdate(
 //   - []cleanup.RemovedImageInfo: Slice of successfully cleaned image info.
 func performImageCleanup(log *zerolog.Logger, ctx context.Context,
 	client Client,
-	enabled bool,
 	cleanupImageInfos []cleanup.RemovedImageInfo,
 	timeout time.Duration,
 ) []cleanup.RemovedImageInfo {
-	if !enabled || len(cleanupImageInfos) == 0 {
+	if len(cleanupImageInfos) == 0 {
 		return []cleanup.RemovedImageInfo{}
 	}
 
@@ -534,23 +610,26 @@ func logUpdateReport(log *zerolog.Logger, result *state.Report) {
 
 // sendNotifications handles sending notifications about update results.
 //
-// It supports both grouped and per-container notifications based on configuration flags.
-// A grouped report below the notifications level is not sent. The session's
-// end then sends the lines it queued, without the report.
+// It supports both grouped and per-container notifications based on the
+// session's notification settings. A grouped report below the notifications
+// level is not sent. With the notification-report-skip-unchanged configuration
+// option, neither is a grouped report of a session in which no container
+// needs a notification of its own. The session's end then sends the lines it
+// queued, without the report.
 //
 // Parameters:
-//   - notifier: Decides which reports are worth a notification. It may be nil.
-//   - send: Sends a report through the session's notification batch. Nil when notifier is nil.
-//   - notificationSplitByContainer: Boolean flag enabling a separate notification for each container.
-//   - notificationReport: Boolean flag enabling report-based notifications.
+//   - params: The session's notifier and notification settings. A session
+//     without a notifier skips this step.
+//   - send: Sends a report through the session's notification batch. Nil when
+//     the session has no notifier.
 //   - result: The report containing the results of the update operation.
-func sendNotifications(log *zerolog.Logger, notifier Notifier, send func(*state.Report),
-	notificationSplitByContainer, notificationReport bool,
-	result *state.Report,
-) {
+func sendNotifications(params RunUpdatesWithNotificationsParams, send func(*state.Report), result *state.Report) {
+	notifier := params.Notifier
 	if notifier == nil {
 		return
 	}
+
+	log := params.Logger
 
 	// notify sends a report through the session's batch when it is worth a
 	// notification at the configured notifications level.
@@ -560,8 +639,14 @@ func sendNotifications(log *zerolog.Logger, notifier Notifier, send func(*state.
 		}
 	}
 
-	if notificationSplitByContainer {
-		sendSplitNotifications(log, notify, notificationReport, result)
+	if params.NotificationSplitByContainer {
+		sendSplitNotifications(log, notify, params.NotificationReport, result)
+
+		return
+	}
+
+	if params.NotificationReportSkipUnchanged && !needsNotification(result) {
+		log.Debug().Msg("Session report skipped because no container needs a notification")
 
 		return
 	}
@@ -571,11 +656,8 @@ func sendNotifications(log *zerolog.Logger, notifier Notifier, send func(*state.
 
 // sendSplitNotifications handles sending notifications when split by container is enabled.
 //
-// It sends one notification for each of these containers:
-//   - an updated or restarted container
-//   - a container whose update failed
-//   - a monitor-only container with a newer image
-//   - a container skipped during its update cooldown
+// It sends one notification for each container in the session that needs a
+// notification of its own.
 //
 // The notificationReport flag picks report-based or filtered entry
 // notifications. A container without a name is skipped. The session report
@@ -599,32 +681,13 @@ func sendSplitNotifications(log *zerolog.Logger, notify func(*state.Report),
 		Int("scanned_count", len(result.Scanned())).
 		Msg("Split notifications: container counts by category")
 
-	// inCooldown reports whether a skipped container waits out its update cooldown.
-	inCooldown := func(status *state.ContainerStatus) bool {
-		return status.CooldownDelay() != ""
-	}
-
-	passes := []struct {
-		include  func(*state.ContainerStatus) bool
-		category string
-		reports  []*state.ContainerStatus
-	}{
-		{include: nil, category: "updated", reports: result.Updated()},
-		{include: nil, category: "restarted", reports: result.Restarted()},
-		{include: nil, category: "failed", reports: result.Failed()},
-		{include: (*state.ContainerStatus).IsMonitorOnly, category: "monitor-only stale", reports: result.Stale()},
-		{include: inCooldown, category: "cooldown-skipped", reports: result.Skipped()},
-	}
-
-	for _, pass := range passes {
+	for _, pass := range notificationPasses(result) {
 		notifyContainers(notifyContainersParams{
 			log:           log,
 			notify:        notify,
-			reports:       pass.reports,
 			result:        result,
-			category:      pass.category,
+			pass:          pass,
 			logBeforeSend: !notificationReport,
-			include:       pass.include,
 		})
 	}
 
@@ -636,30 +699,28 @@ type notifyContainersParams struct {
 	result        *state.Report
 	notify        func(*state.Report)
 	log           *zerolog.Logger
-	include       func(*state.ContainerStatus) bool
-	category      string
-	reports       []*state.ContainerStatus
+	pass          notificationPass
 	logBeforeSend bool
 }
 
 // notifyContainers sends per-container notifications for a report collection.
 //
-// It skips a container without a name. It also skips one that include
-// rejects. A nil include notifies every named container.
+// It skips a container without a name. It also skips one that the pass does
+// not select.
 //
 // Parameters:
 //   - params: Named inputs for the category-specific notification pass.
 func notifyContainers(params notifyContainersParams) {
-	for _, report := range params.reports {
+	for _, report := range params.pass.reports {
 		if strings.TrimSpace(report.Name()) == "" {
 			params.log.Debug().
 				Str("container_id", report.ID().ShortID()).
-				Msg("Encountered " + params.category + " container with empty name, skipping notification")
+				Msg("Encountered " + params.pass.category + " container with empty name, skipping notification")
 
 			continue
 		}
 
-		if params.include != nil && !params.include(report) {
+		if !params.pass.notifies(report) {
 			continue
 		}
 
@@ -667,11 +728,57 @@ func notifyContainers(params notifyContainersParams) {
 			params.log.Debug().
 				Str("container", report.Name()).
 				Str("image", report.ImageName()).
-				Msg("Sending individual notification for " + params.category + " container")
+				Msg("Sending individual notification for " + params.pass.category + " container")
 		}
 
 		params.notify(state.NewSingleContainerReport(report, params.result))
 	}
+}
+
+// notificationPasses returns the categories of a session's containers that
+// need a notification of their own.
+//
+// Every updated, restarted, or failed container needs one. So does a stale
+// container whose monitor-only setting kept Watchtower from updating it and a
+// skipped container that waits out an update cooldown.
+//
+// Parameters:
+//   - result: The session's report.
+//
+// Returns:
+//   - []notificationPass: One pass for each category, in the order the split
+//     notifications go out.
+func notificationPasses(result *state.Report) []notificationPass {
+	// inCooldown reports whether a skipped container waits out its update cooldown.
+	inCooldown := func(status *state.ContainerStatus) bool {
+		return status.CooldownDelay() != ""
+	}
+
+	return []notificationPass{
+		{include: nil, category: "updated", reports: result.Updated()},
+		{include: nil, category: "restarted", reports: result.Restarted()},
+		{include: nil, category: "failed", reports: result.Failed()},
+		{include: (*state.ContainerStatus).IsMonitorOnly, category: "monitor-only stale", reports: result.Stale()},
+		{include: inCooldown, category: "cooldown-skipped", reports: result.Skipped()},
+	}
+}
+
+// needsNotification reports whether any container in the session needs a
+// notification of its own.
+//
+// Parameters:
+//   - result: The session's report.
+//
+// Returns:
+//   - bool: True when a notification pass selects a container.
+func needsNotification(result *state.Report) bool {
+	for _, pass := range notificationPasses(result) {
+		if slices.ContainsFunc(pass.reports, pass.notifies) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // generateAndLogMetric creates a metric from the update results and logs it.
@@ -704,19 +811,47 @@ func generateAndLogMetric(log *zerolog.Logger, result *state.Report) *metrics.Me
 	return metricResults
 }
 
-// newScanMetric counts the containers in each category of a session report.
+// newScanMetric counts the containers in each category of a session report
+// and lists the ones the session updated, restarted, or failed to update.
 //
 // Parameters:
 //   - report: The session report. It must not be nil.
 //
 // Returns:
-//   - *metrics.Metric: The session's counts, with ScanFailed unset.
+//   - *metrics.Metric: The session's counts and containers, with ScanFailed unset.
 func newScanMetric(report *state.Report) *metrics.Metric {
-	return &metrics.Metric{
+	metric := &metrics.Metric{
 		Scanned:   len(report.Scanned()),
 		Updated:   len(report.Updated()),
 		Failed:    len(report.Failed()),
 		Restarted: len(report.Restarted()),
 		Skipped:   len(report.Skipped()),
+		Stale:     len(report.Stale()),
 	}
+
+	changed := slices.Concat(report.Updated(), report.Restarted(), report.Failed())
+	if len(changed) == 0 {
+		return metric
+	}
+
+	metric.Containers = make([]metrics.ContainerOutcome, 0, len(changed))
+
+	for _, status := range changed {
+		// The history keeps this text for up to 500 scans, while errors and
+		// image annotations can have any length. Each is shortened and then
+		// copied, since a short part of a long original keeps all of it in
+		// memory.
+		metric.Containers = append(metric.Containers, metrics.ContainerOutcome{
+			Name:                status.Name(),
+			Image:               status.ImageName(),
+			ImageID:             string(status.CurrentImageID()),
+			LatestImageID:       string(status.LatestImageID()),
+			State:               status.State(),
+			Error:               strings.Clone(logging.BoundedLine(status.Error())),
+			CurrentImageVersion: strings.Clone(logging.BoundedLine(status.CurrentImageVersion())),
+			LatestImageVersion:  strings.Clone(logging.BoundedLine(status.LatestImageVersion())),
+		})
+	}
+
+	return metric
 }

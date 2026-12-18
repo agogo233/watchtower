@@ -69,8 +69,8 @@ func orchestratorCalls(client *mockSelfupdate.MockHandoffClient) []string {
 		case "GetContainer", "StartContainerByID":
 			target = string(call.Arguments.Get(1).(container.ContainerID))[:3]
 		case "RenameContainer":
-			target = call.Arguments.Get(1).(*container.Container).ID().ShortID()[:3] + " to " + call.Arguments.String(2)
-		case "StopContainer", "RemoveContainer", "StartContainer", "StopAndRemoveContainer":
+			target = call.Arguments.Get(1).(container.ContainerID).ShortID()[:3] + " to " + call.Arguments.String(2)
+		case "StopContainer", "RemoveContainer", "CreateContainer", "StopAndRemoveContainer":
 			target = call.Arguments.Get(1).(*container.Container).ID().ShortID()[:3]
 		case "RemoveImageByID":
 			target = call.Arguments.String(2)
@@ -239,7 +239,9 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 	tests := []struct {
 		name string
 		// oldName is the old container's name. Empty means the original name.
-		oldName      string
+		oldName string
+		// autoRemove gives the old container the Docker AutoRemove option.
+		autoRemove   bool
 		originalName string
 		cleanup      bool
 		setup        func(client *mockSelfupdate.MockHandoffClient, old *container.Container)
@@ -275,7 +277,8 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 				"GetContainer 01d",
 				"StopContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
+				"CreateContainer 01d",
+				"StartContainerByID 0e0",
 				"GetContainer 0e0",
 				"RemoveContainer 01d",
 			},
@@ -286,8 +289,8 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				expectNewStart(client, old, nil)
 				expectNewRunning(client, true)
 				client.EXPECT().RemoveContainer(mock.Anything, old).Return(nil)
 				client.EXPECT().RemoveImageByID(mock.Anything, container.ImageID(orchestratorOldImage), orchestratorOldImage).
@@ -297,26 +300,28 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 				"GetContainer 01d",
 				"StopContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
+				"CreateContainer 01d",
+				"StartContainerByID 0e0",
 				"GetContainer 0e0",
 				"RemoveContainer 01d",
 				"RemoveImageByID " + orchestratorOldImage,
 			},
 		},
 		{
-			name:    "old container already renamed is not renamed again",
+			name:    "old container already renamed keeps its name while its replacement takes the original",
 			oldName: orchestratorRenamedName,
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
+				expectNewStart(client, old, nil)
 				expectNewRunning(client, true)
 				client.EXPECT().RemoveContainer(mock.Anything, old).Return(nil)
 			},
 			wantCalls: []string{
 				"GetContainer 01d",
 				"StopContainer 01d",
-				"StartContainer 01d",
+				"CreateContainer 01d",
+				"StartContainerByID 0e0",
 				"GetContainer 0e0",
 				"RemoveContainer 01d",
 			},
@@ -326,14 +331,72 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(errOrchestratorTestNotFound)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
+				expectNewStart(client, old, nil)
 				expectNewRunning(client, true)
 			},
 			wantCalls: []string{
 				"GetContainer 01d",
 				"StopContainer 01d",
-				"StartContainer 01d",
+				"CreateContainer 01d",
+				"StartContainerByID 0e0",
 				"GetContainer 0e0",
+			},
+		},
+		{
+			// Docker deletes the container when it stops. A rename that loses
+			// the race against that deletion would stop the handoff before any
+			// replacement exists.
+			name:       "AutoRemove old container is removed with the stop and not renamed",
+			autoRemove: true,
+			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
+				expectOldInspect(client, old)
+				client.EXPECT().StopAndRemoveContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
+				expectNewStart(client, old, nil)
+				expectNewRunning(client, true)
+			},
+			wantCalls: []string{
+				"GetContainer 01d",
+				"StopAndRemoveContainer 01d",
+				"CreateContainer 01d",
+				"StartContainerByID 0e0",
+				"GetContainer 0e0",
+			},
+		},
+		{
+			name:       "failed start after an AutoRemove old container leaves nothing to restore",
+			autoRemove: true,
+			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
+				expectOldInspect(client, old)
+				client.EXPECT().StopAndRemoveContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil).Once()
+				expectNewStart(client, old, errOrchestratorTestDocker)
+
+				failedNew := orchestratorContainer(orchestratorNewID, "/watchtower", false)
+				client.EXPECT().GetContainer(mock.Anything, container.ContainerID(orchestratorNewID)).Return(failedNew, nil).Once()
+				client.EXPECT().StopAndRemoveContainer(mock.Anything, failedNew, orchestratorStopTimeout).Return(nil).Once()
+			},
+			wantErr: errOrchestratorTestDocker,
+			wantCalls: []string{
+				"GetContainer 01d",
+				"StopAndRemoveContainer 01d",
+				"CreateContainer 01d",
+				"StartContainerByID 0e0",
+				"GetContainer 0e0",
+				"StopAndRemoveContainer 0e0",
+			},
+		},
+		{
+			name:       "create failure after an AutoRemove old container leaves nothing to restore",
+			autoRemove: true,
+			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
+				expectOldInspect(client, old)
+				client.EXPECT().StopAndRemoveContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil).Once()
+				client.EXPECT().CreateContainer(mock.Anything, old, orchestratorOriginalName).Return("", errOrchestratorTestDocker).Once()
+			},
+			wantErr: errOrchestratorTestDocker,
+			wantCalls: []string{
+				"GetContainer 01d",
+				"StopAndRemoveContainer 01d",
+				"CreateContainer 01d",
 			},
 		},
 		{
@@ -343,8 +406,8 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(errOrchestratorTestDocker)
 				client.EXPECT().GetContainer(mock.Anything, container.ContainerID(orchestratorOldID)).
 					Return(orchestratorContainer(orchestratorOldID, orchestratorOldName, false), nil).Once()
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				expectNewStart(client, old, nil)
 				expectNewRunning(client, true)
 				client.EXPECT().RemoveContainer(mock.Anything, old).Return(nil)
 			},
@@ -353,7 +416,8 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 				"StopContainer 01d",
 				"GetContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
+				"CreateContainer 01d",
+				"StartContainerByID 0e0",
 				"GetContainer 0e0",
 				"RemoveContainer 01d",
 			},
@@ -374,7 +438,7 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(errOrchestratorTestDocker)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(errOrchestratorTestDocker)
 				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorOldID)).Return(nil)
 			},
 			wantErr: errOrchestratorTestDocker,
@@ -390,7 +454,7 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(errOrchestratorTestDocker)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(errOrchestratorTestDocker)
 				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorOldID)).
 					Return(errOrchestratorTestDocker)
 			},
@@ -408,9 +472,9 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return("", errOrchestratorTestDocker)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorOriginalName).Return(nil)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				client.EXPECT().CreateContainer(mock.Anything, old, orchestratorOriginalName).Return("", errOrchestratorTestDocker)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorOriginalName).Return(nil)
 				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorOldID)).Return(nil)
 			},
 			wantErr: errOrchestratorTestDocker,
@@ -418,7 +482,7 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 				"GetContainer 01d",
 				"StopContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
+				"CreateContainer 01d",
 				"RenameContainer 01d to watchtower",
 				"StartContainerByID 01d",
 			},
@@ -429,15 +493,15 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return("", errOrchestratorTestDocker)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				client.EXPECT().CreateContainer(mock.Anything, old, "").Return("", errOrchestratorTestDocker)
 			},
 			wantErr: errOrchestratorTestDocker,
 			wantCalls: []string{
 				"GetContainer 01d",
 				"StopContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
+				"CreateContainer 01d",
 			},
 		},
 		{
@@ -445,55 +509,30 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return("", errOrchestratorTestDocker)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorOriginalName).Return(errOrchestratorTestDocker)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				client.EXPECT().CreateContainer(mock.Anything, old, orchestratorOriginalName).Return("", errOrchestratorTestDocker)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorOriginalName).Return(errOrchestratorTestDocker)
 			},
 			wantErr: errOrchestratorTestDocker,
 			wantCalls: []string{
 				"GetContainer 01d",
 				"StopContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
+				"CreateContainer 01d",
 				"RenameContainer 01d to watchtower",
 			},
 			wantErrorLogs: []string{"Failed to restore old Watchtower container name. Manual intervention required"},
-		},
-		{
-			name: "stopped new container is started",
-			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
-				expectOldInspect(client, old)
-				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
-				expectNewRunning(client, false)
-				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorNewID)).Return(nil)
-				expectNewRunning(client, true)
-				client.EXPECT().RemoveContainer(mock.Anything, old).Return(nil)
-			},
-			wantCalls: []string{
-				"GetContainer 01d",
-				"StopContainer 01d",
-				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
-				"GetContainer 0e0",
-				"StartContainerByID 0e0",
-				"GetContainer 0e0",
-				"RemoveContainer 01d",
-			},
 		},
 		{
 			name: "new container that fails to start is removed and the old one restored",
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
-				expectNewRunning(client, false)
-				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorNewID)).Return(errOrchestratorTestDocker)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				expectNewStart(client, old, errOrchestratorTestDocker)
 				newContainer := expectNewRunning(client, false)
 				client.EXPECT().StopAndRemoveContainer(mock.Anything, newContainer, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorOriginalName).Return(nil)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorOriginalName).Return(nil)
 				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorOldID)).Return(nil)
 			},
 			wantErr: errOrchestratorTestDocker,
@@ -501,8 +540,7 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 				"GetContainer 01d",
 				"StopContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
-				"GetContainer 0e0",
+				"CreateContainer 01d",
 				"StartContainerByID 0e0",
 				"GetContainer 0e0",
 				"StopAndRemoveContainer 0e0",
@@ -515,14 +553,12 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
-				expectNewRunning(client, false)
-				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorNewID)).Return(nil)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				expectNewStart(client, old, nil)
 				expectNewRunning(client, false)
 				newContainer := expectNewRunning(client, false)
 				client.EXPECT().StopAndRemoveContainer(mock.Anything, newContainer, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorOriginalName).Return(nil)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorOriginalName).Return(nil)
 				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorOldID)).Return(nil)
 			},
 			wantErr: errNewContainerNotRunning,
@@ -530,8 +566,7 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 				"GetContainer 01d",
 				"StopContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
-				"GetContainer 0e0",
+				"CreateContainer 01d",
 				"StartContainerByID 0e0",
 				"GetContainer 0e0",
 				"GetContainer 0e0",
@@ -545,8 +580,8 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				expectNewStart(client, old, nil)
 				expectNewRunning(client, true)
 				client.EXPECT().RemoveContainer(mock.Anything, old).Return(errOrchestratorTestDocker)
 			},
@@ -554,7 +589,8 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 				"GetContainer 01d",
 				"StopContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
-				"StartContainer 01d",
+				"CreateContainer 01d",
+				"StartContainerByID 0e0",
 				"GetContainer 0e0",
 				"RemoveContainer 01d",
 			},
@@ -577,6 +613,8 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 			}
 
 			old := orchestratorContainer(orchestratorOldID, oldName, true)
+			old.ContainerInfo().HostConfig.AutoRemove = tt.autoRemove
+
 			client := mockSelfupdate.NewMockHandoffClient(t)
 			tt.setup(client, old)
 
@@ -610,7 +648,8 @@ func TestOrchestrateSelfUpdate_Handoff(t *testing.T) {
 // the stop begins leaves the old container running. A signal while Docker
 // stops the old container lets the stop finish on a context of its own. The
 // rename then fails on the canceled context, and the old container is started
-// again on a live context.
+// again on a live context. When Docker deletes the old container on stop, the
+// replacement is created and started on a live context instead.
 func TestOrchestrateSelfUpdate_StopSignal(t *testing.T) {
 	t.Parallel()
 
@@ -622,8 +661,12 @@ func TestOrchestrateSelfUpdate_StopSignal(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		setup     func(t *testing.T, client *mockSelfupdate.MockHandoffClient, old *container.Container, cancel context.CancelFunc)
+		name string
+		// autoRemove gives the old container the Docker AutoRemove option.
+		autoRemove bool
+		setup      func(t *testing.T, client *mockSelfupdate.MockHandoffClient, old *container.Container, cancel context.CancelFunc)
+		// wantErr is the error the handoff returns. Nil means it completes.
+		wantErr   error
 		wantCalls []string
 	}{
 		{
@@ -636,6 +679,7 @@ func TestOrchestrateSelfUpdate_StopSignal(t *testing.T) {
 						return old, nil
 					}).Once()
 			},
+			wantErr:   context.Canceled,
 			wantCalls: []string{"GetContainer 01d"},
 		},
 		{
@@ -652,8 +696,8 @@ func TestOrchestrateSelfUpdate_StopSignal(t *testing.T) {
 						return nil
 					}).Once()
 				// The Docker client fails every call made on an ended context.
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).
-					RunAndReturn(func(ctx context.Context, _ *container.Container, _ string) error {
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).
+					RunAndReturn(func(ctx context.Context, _ container.ContainerID, _ string) error {
 						return ctx.Err()
 					}).Once()
 				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorOldID)).
@@ -663,11 +707,48 @@ func TestOrchestrateSelfUpdate_StopSignal(t *testing.T) {
 						return nil
 					}).Once()
 			},
+			wantErr: context.Canceled,
 			wantCalls: []string{
 				"GetContainer 01d",
 				"StopContainer 01d",
 				"RenameContainer 01d to watchtower-old-01d000000000",
 				"StartContainerByID 01d",
+			},
+		},
+		{
+			name:       "while an AutoRemove old container stops",
+			autoRemove: true,
+			setup: func(t *testing.T, client *mockSelfupdate.MockHandoffClient, old *container.Container, cancel context.CancelFunc) {
+				t.Helper()
+
+				expectOldInspect(client, old)
+				client.EXPECT().StopAndRemoveContainer(mock.Anything, old, orchestratorStopTimeout).
+					RunAndReturn(func(ctx context.Context, _ *container.Container, _ time.Duration) error {
+						cancel()
+						requireLive(t, ctx)
+
+						return nil
+					}).Once()
+				client.EXPECT().CreateContainer(mock.Anything, old, orchestratorOriginalName).
+					RunAndReturn(func(ctx context.Context, _ *container.Container, _ string) (container.ContainerID, error) {
+						requireLive(t, ctx)
+
+						return container.ContainerID(orchestratorNewID), nil
+					}).Once()
+				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorNewID)).
+					RunAndReturn(func(ctx context.Context, _ container.ContainerID) error {
+						requireLive(t, ctx)
+
+						return nil
+					}).Once()
+				expectNewRunning(client, true)
+			},
+			wantCalls: []string{
+				"GetContainer 01d",
+				"StopAndRemoveContainer 01d",
+				"CreateContainer 01d",
+				"StartContainerByID 0e0",
+				"GetContainer 0e0",
 			},
 		},
 	}
@@ -680,11 +761,17 @@ func TestOrchestrateSelfUpdate_StopSignal(t *testing.T) {
 			defer cancel()
 
 			old := orchestratorContainer(orchestratorOldID, orchestratorOldName, true)
+			old.ContainerInfo().HostConfig.AutoRemove = tt.autoRemove
+
 			client := mockSelfupdate.NewMockHandoffClient(t)
 			tt.setup(t, client, old, cancel)
 
 			err := orchestrateSelfUpdate(newTestLogger(t), ctx, client, handoffEnv(orchestratorOldID))
-			require.ErrorIs(t, err, context.Canceled)
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
 
 			assert.Equal(t, tt.wantCalls, orchestratorCalls(client))
 		})
@@ -698,15 +785,23 @@ func expectOldInspect(client *mockSelfupdate.MockHandoffClient, old *container.C
 }
 
 // expectHandoffSuccess expects every Docker call of a handoff that completes
-// without cleanup: inspect, stop, rename, start, verify and remove the old
-// container.
+// without cleanup: inspect, stop, rename, create, start, verify, and remove
+// the old container.
 func expectHandoffSuccess(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 	expectOldInspect(client, old)
 	client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-	client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-	client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
+	client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+	expectNewStart(client, old, nil)
 	expectNewRunning(client, true)
 	client.EXPECT().RemoveContainer(mock.Anything, old).Return(nil)
+}
+
+// expectNewStart expects the orchestrator to create the new container from the
+// old one under the original name, whatever name the old one has, and start
+// it. A start error, when the caller passes one, fails the start.
+func expectNewStart(client *mockSelfupdate.MockHandoffClient, old *container.Container, startErr error) {
+	client.EXPECT().CreateContainer(mock.Anything, old, orchestratorOriginalName).Return(container.ContainerID(orchestratorNewID), nil).Once()
+	client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(orchestratorNewID)).Return(startErr).Once()
 }
 
 // expectNewRunning expects one inspection of the new container, reporting it
@@ -745,8 +840,8 @@ func TestOrchestrateSelfUpdate_RecoveryAfterDeadline(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).
-					RunAndReturn(func(ctx context.Context, _ *container.Container, _ string) error {
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).
+					RunAndReturn(func(ctx context.Context, _ container.ContainerID, _ string) error {
 						<-ctx.Done()
 
 						return ctx.Err()
@@ -759,14 +854,14 @@ func TestOrchestrateSelfUpdate_RecoveryAfterDeadline(t *testing.T) {
 			setup: func(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).
-					RunAndReturn(func(ctx context.Context, _ *container.Container) (container.ContainerID, error) {
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				client.EXPECT().CreateContainer(mock.Anything, old, orchestratorOriginalName).
+					RunAndReturn(func(ctx context.Context, _ *container.Container, _ string) (container.ContainerID, error) {
 						<-ctx.Done()
 
 						return "", ctx.Err()
 					})
-				client.EXPECT().RenameContainer(liveCtx, old, orchestratorOriginalName).Return(nil)
+				client.EXPECT().RenameContainer(liveCtx, old.ID(), orchestratorOriginalName).Return(nil)
 				client.EXPECT().StartContainerByID(liveCtx, container.ContainerID(orchestratorOldID)).Return(nil)
 			},
 		},
@@ -777,8 +872,8 @@ func TestOrchestrateSelfUpdate_RecoveryAfterDeadline(t *testing.T) {
 
 				expectOldInspect(client, old)
 				client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(mock.Anything, old, orchestratorRenamedName[1:]).Return(nil)
-				client.EXPECT().StartContainer(mock.Anything, old).Return(container.ContainerID(orchestratorNewID), nil)
+				client.EXPECT().RenameContainer(mock.Anything, old.ID(), orchestratorRenamedName[1:]).Return(nil)
+				expectNewStart(client, old, nil)
 				client.EXPECT().GetContainer(mock.Anything, container.ContainerID(orchestratorNewID)).
 					RunAndReturn(func(ctx context.Context, _ container.ContainerID) (*container.Container, error) {
 						<-ctx.Done()
@@ -787,7 +882,7 @@ func TestOrchestrateSelfUpdate_RecoveryAfterDeadline(t *testing.T) {
 					}).Once()
 				client.EXPECT().GetContainer(liveCtx, container.ContainerID(orchestratorNewID)).Return(newContainer, nil).Once()
 				client.EXPECT().StopAndRemoveContainer(liveCtx, newContainer, orchestratorStopTimeout).Return(nil)
-				client.EXPECT().RenameContainer(liveCtx, old, orchestratorOriginalName).Return(nil)
+				client.EXPECT().RenameContainer(liveCtx, old.ID(), orchestratorOriginalName).Return(nil)
 				client.EXPECT().StartContainerByID(liveCtx, container.ContainerID(orchestratorOldID)).Return(nil)
 			},
 		},

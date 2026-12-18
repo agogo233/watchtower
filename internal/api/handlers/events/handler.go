@@ -4,18 +4,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
+	"reflect"
+	"strconv"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/rs/zerolog"
 
 	observabilityEvents "github.com/nicholas-fedor/watchtower/internal/observability/events"
 )
-
-// sseRetryInterval is the reconnect delay for SSE clients.
-const sseRetryInterval = 5 * time.Second
 
 // Handler serves the /v1/events endpoint with Server-Sent Events.
 type Handler struct {
@@ -24,7 +25,18 @@ type Handler struct {
 	Path           string
 	Broadcaster    *observabilityEvents.Broadcaster
 	AllowedOrigins []string
+
+	// writeTimeout bounds each write of a stream to its client.
+	writeTimeout time.Duration
 }
+
+const (
+	// sseRetryInterval is the reconnect delay for SSE clients.
+	sseRetryInterval = 5 * time.Second
+	// sseWriteTimeout is how long a write to a client that has stopped reading
+	// may block before the stream ends and frees its subscriber slot.
+	sseWriteTimeout = 30 * time.Second
+)
 
 // NewHandler creates a new events handler backed by the given broadcaster.
 //
@@ -43,28 +55,51 @@ func NewHandler(log *zerolog.Logger, b *observabilityEvents.Broadcaster, allowed
 
 	return &Handler{
 		log:            log,
+		writeTimeout:   sseWriteTimeout,
 		Path:           "/v1/events",
 		Broadcaster:    b,
 		AllowedOrigins: allowedOrigins,
 	}
 }
 
+// Operation describes the events endpoint for the OpenAPI document.
+//
+// Parameters:
+//   - schemas: Registry of the document's schemas, which gains the schema of
+//     an event.
+//
+// Returns:
+//   - huma.Operation: The operation that Handle serves.
+func (h *Handler) Operation(schemas huma.Registry) huma.Operation {
+	event := reflect.TypeFor[observabilityEvents.Event]()
+
+	return huma.Operation{
+		OperationID: "stream-events",
+		Method:      http.MethodGet,
+		Path:        h.Path,
+		Summary:     "Real-time events stream",
+		Description: "Streams Watchtower operational events via Server-Sent Events (SSE). " +
+			"Each event's name is its type, one of scan_started, scan_completed, scan_failed, or image_cleanup, " +
+			"and its data is the event as JSON.\n\n" +
+			"**SSE is not supported by \"Try it out\"**.",
+		Tags: []string{"events"},
+		Responses: map[string]*huma.Response{
+			strconv.Itoa(http.StatusOK): {
+				Description: "Event stream (SSE)",
+				Content: map[string]*huma.MediaType{
+					"text/event-stream": {Schema: schemas.Schema(event, true, event.Name())},
+				},
+			},
+		},
+		// 403 for an origin that is not allowed, 503 when no subscriber slot is free.
+		Errors: []int{http.StatusForbidden, http.StatusServiceUnavailable},
+	}
+}
+
 // Handle streams Watchtower events to the client using Server-Sent Events.
 //
 // Returns:
-//
 //   - fiber.Handler: The registered route handler for SSE streaming.
-//
-//     @Summary		Real-time events stream
-//     @Description	Streams Watchtower operational events (scan started/completed, update started/completed/failed) via Server-Sent Events (SSE).
-//     @Description
-//     @Description	**SSE is not supported by "Try it out"**.
-//     @Tags			events
-//     @Produce		text/event-stream
-//     @Success		200	{string}	string	"Event stream (SSE)"
-//     @Failure		401	{string}	string	"Missing or invalid events token"
-//     @Security		EventsToken
-//     @Router			/v1/events [get]
 func (h *Handler) Handle() fiber.Handler {
 	return func(c fiber.Ctx) error {
 		if !h.checkOrigin(c) {
@@ -154,40 +189,49 @@ func (h *Handler) subscribe() (<-chan observabilityEvents.Event, <-chan struct{}
 // Returns:
 //   - error: Non-nil if the SSE middleware fails to start or the stream errors.
 func (h *Handler) serveStream(c fiber.Ctx, subCh <-chan observabilityEvents.Event, done <-chan struct{}) error {
-	// The server closes this channel when it starts shutting down. The stream's
-	// own context does not end then, and its Done channel closes only after a
-	// failed write, so without it a stream would hold the shutdown open until
-	// the next heartbeat.
-	shutdown := c.RequestCtx().Done()
+	// The app closes this channel when its shutdown begins, which is also when
+	// the middleware ends the stream.
+	shutdown := c.App().ShutdownSignal()
 	conn := c.RequestCtx().Conn()
 
 	return sse.New(sse.Config{
-		Retry: sseRetryInterval,
+		Retry:        sseRetryInterval,
+		WriteTimeout: h.writeTimeout,
 		OnClose: func(_ fiber.Ctx, _ error) {
 			h.Broadcaster.Unsubscribe(subCh)
 		},
+		// A stream that never starts, such as the answer to a HEAD request,
+		// skips Handler and OnClose.
+		OnDiscard: func(_ fiber.Ctx) {
+			h.Broadcaster.Unsubscribe(subCh)
+		},
 		Handler: func(c fiber.Ctx, stream *sse.Stream) error {
-			go failWritesOnShutdown(conn, shutdown, stream.Done())
+			// A stream that starts during a shutdown has already ended here,
+			// before the server has sent its opening bytes, so closing the
+			// connection would cut them.
+			select {
+			case <-stream.Done():
+			default:
+				go closeOnShutdown(conn, shutdown, stream.Done())
+			}
 
-			return h.dispatchEvents(stream, subCh, done, shutdown)
+			return h.dispatchEvents(stream, subCh, done)
 		},
 	})(c)
 }
 
-// dispatchEvents reads from the subscriber channel and writes each event to
-// the SSE stream until the subscriber is unsubscribed, the stream ends, or the
-// server shuts down.
+// dispatchEvents writes each event from the subscriber channel to the SSE
+// stream until the subscription or the stream ends.
 //
 // Parameters:
 //   - stream: The SSE stream for writing events.
 //   - subCh: The event channel for receiving SSE events.
 //   - done: The done channel closed when the subscriber is unsubscribed.
-//   - shutdown: The channel the server closes when it starts shutting down.
 //
 // Returns:
-//   - error: Non-nil if a stream write fails. Nil on normal unsubscribe,
-//     stream close, or server shutdown.
-func (h *Handler) dispatchEvents(stream *sse.Stream, subCh <-chan observabilityEvents.Event, done, shutdown <-chan struct{}) error {
+//   - error: Non-nil if a stream write fails or the stream ends. Nil when the
+//     subscription ends.
+func (h *Handler) dispatchEvents(stream *sse.Stream, subCh <-chan observabilityEvents.Event, done <-chan struct{}) error {
 	for {
 		select {
 		case event, ok := <-subCh:
@@ -216,26 +260,33 @@ func (h *Handler) dispatchEvents(stream *sse.Stream, subCh <-chan observabilityE
 			return nil
 		case <-stream.Done():
 			return fmt.Errorf("stream error: %w", stream.Err())
-		case <-shutdown:
-			return nil
 		}
 	}
 }
 
-// failWritesOnShutdown makes writes to conn fail at once when the server starts
-// shutting down. The server sets no write timeout, so a write to a client that
-// has stopped reading would otherwise block and hold the shutdown open until
-// its grace period ends.
+// closeOnShutdown closes conn when the app starts shutting down.
+//
+// A write to a client that has stopped reading would otherwise block for up to
+// 30 seconds, holding the shutdown open past its grace period. A write deadline
+// would not end it, since the middleware sets a new one before each write.
 //
 // Parameters:
 //   - conn: The stream's connection.
-//   - shutdown: The channel the server closes when it starts shutting down.
+//   - shutdown: The channel the app closes when its shutdown begins.
 //   - streamDone: The channel the stream closes when it ends.
-func failWritesOnShutdown(conn net.Conn, shutdown, streamDone <-chan struct{}) {
+func closeOnShutdown(conn net.Conn, shutdown, streamDone <-chan struct{}) {
 	select {
 	case <-shutdown:
-		_ = conn.SetWriteDeadline(time.Now())
 	case <-streamDone:
+	}
+
+	// A shutdown also ends the stream, so the first select can find both
+	// channels closed and pick the stream's. Check the shutdown again whichever
+	// one it picked.
+	select {
+	case <-shutdown:
+		_ = conn.Close()
+	default:
 	}
 }
 

@@ -95,6 +95,22 @@
   list-parse: none
   hidden: false
   deprecated: ""
+--update-on-container-start
+  shorthand: ""
+  kind: bool
+  default: false
+  env: WATCHTOWER_UPDATE_ON_CONTAINER_START
+  list-parse: none
+  hidden: false
+  deprecated: ""
+--container-schedules
+  shorthand: ""
+  kind: bool
+  default: false
+  env: WATCHTOWER_CONTAINER_SCHEDULES
+  list-parse: none
+  hidden: false
+  deprecated: ""
 --run-once
   shorthand: "R"
   kind: bool
@@ -546,6 +562,14 @@
   kind: bool
   default: false
   env: WATCHTOWER_NOTIFICATION_REPORT
+  list-parse: none
+  hidden: false
+  deprecated: ""
+--notification-report-skip-unchanged
+  shorthand: ""
+  kind: bool
+  default: false
+  env: WATCHTOWER_NOTIFICATION_REPORT_SKIP_UNCHANGED
   list-parse: none
   hidden: false
   deprecated: ""

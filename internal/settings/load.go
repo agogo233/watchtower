@@ -273,11 +273,8 @@ func loadDocker(log *zerolog.Logger, values *flagValues) (docker.Docker, error) 
 		return settings, nil
 	}
 
-	// The default host is the local socket, where TLS does not apply.
-	socket := settings.Host == "" ||
-		strings.HasPrefix(settings.Host, "unix://") ||
-		strings.HasPrefix(settings.Host, "npipe://")
-	if settings.CertPath == "" && !socket {
+	// TLS does not apply to a local socket, which is also the default.
+	if settings.CertPath == "" && !settings.LocalSocket() {
 		return docker.Docker{}, errTLSVerifyWithoutCertPath
 	}
 
@@ -316,9 +313,11 @@ func loadCompat(values *flagValues) compatibility.Compatibility {
 // loadSchedule reads schedule settings.
 func loadSchedule(values *flagValues) schedule.Schedule {
 	return schedule.Schedule{
-		IntervalSeconds: values.Int("interval"),
-		Spec:            values.String("schedule"),
-		UpdateOnStart:   values.Bool("update-on-start"),
+		IntervalSeconds:        values.Int("interval"),
+		Spec:                   values.String("schedule"),
+		UpdateOnStart:          values.Bool("update-on-start"),
+		UpdateOnContainerStart: values.Bool("update-on-container-start"),
+		ContainerSchedules:     values.Bool("container-schedules"),
 	}
 }
 
@@ -672,19 +671,20 @@ func loadAPI(values *flagValues) api.API {
 // loadNotify reads notification settings.
 func loadNotify(values *flagValues) notify.Notify {
 	return notify.Notify{
-		URLs:             values.Strings("notification-url"),
-		LegacyTypes:      values.Strings("notifications"),
-		Level:            values.String("notifications-level"),
-		Template:         values.String("notification-template"),
-		TemplateFile:     values.String("notification-template-file"),
-		Report:           values.Bool("notification-report"),
-		SplitByContainer: values.Bool("notification-split-by-container"),
-		SkipTitle:        values.Bool("notification-skip-title"),
-		LogStdout:        values.Bool("notification-log-stdout"),
-		DelaySeconds:     values.Int("notifications-delay"),
-		Hostname:         values.String("notifications-hostname"),
-		TitleTag:         values.String("notification-title-tag"),
-		EmailSubjectTag:  values.String("notification-email-subjecttag"),
+		URLs:                values.Strings("notification-url"),
+		LegacyTypes:         values.Strings("notifications"),
+		Level:               values.String("notifications-level"),
+		Template:            values.String("notification-template"),
+		TemplateFile:        values.String("notification-template-file"),
+		Report:              values.Bool("notification-report"),
+		ReportSkipUnchanged: values.Bool("notification-report-skip-unchanged"),
+		SplitByContainer:    values.Bool("notification-split-by-container"),
+		SkipTitle:           values.Bool("notification-skip-title"),
+		LogStdout:           values.Bool("notification-log-stdout"),
+		DelaySeconds:        values.Int("notifications-delay"),
+		Hostname:            values.String("notifications-hostname"),
+		TitleTag:            values.String("notification-title-tag"),
+		EmailSubjectTag:     values.String("notification-email-subjecttag"),
 		Legacy: notify.Legacy{
 			EmailFrom:           values.String("notification-email-from"),
 			EmailTo:             values.String("notification-email-to"),
@@ -724,8 +724,6 @@ func loadLogging(values *flagValues) logging.Logging {
 	return logging.Logging{
 		Level:   values.String("log-level"),
 		Format:  format,
-		Debug:   values.Bool("debug"),
-		Trace:   values.Bool("trace"),
 		NoColor: values.Bool("no-color"),
 	}
 }
@@ -822,6 +820,41 @@ func validate(log *zerolog.Logger, cfg Config) error {
 			Bool("revive_stopped", cfg.Client.ReviveStopped).
 			Bool("include_stopped", cfg.Client.IncludeStopped).
 			Msg("Revive-stopped has no effect without include-stopped")
+	}
+
+	// Without report mode, the notification template ignores the report, so
+	// skipping it leaves every notification unchanged.
+	if cfg.Notify.ReportSkipUnchanged && !cfg.Notify.Report {
+		log.Warn().
+			Bool("notification_report_skip_unchanged", cfg.Notify.ReportSkipUnchanged).
+			Bool("notification_report", cfg.Notify.Report).
+			Msg("Notification-report-skip-unchanged has no effect without notification-report")
+	}
+
+	// Split notifications never build the grouped report that the option skips.
+	if cfg.Notify.ReportSkipUnchanged && cfg.Notify.SplitByContainer {
+		log.Warn().
+			Bool("notification_report_skip_unchanged", cfg.Notify.ReportSkipUnchanged).
+			Bool("notification_split_by_container", cfg.Notify.SplitByContainer).
+			Msg("Notification-report-skip-unchanged has no effect with notification-split-by-container")
+	}
+
+	// A run-once Watchtower exits after its one update, so it is not there
+	// when a container starts.
+	if cfg.Schedule.UpdateOnContainerStart && cfg.Mode.RunOnce {
+		log.Warn().
+			Bool("update_on_container_start", cfg.Schedule.UpdateOnContainerStart).
+			Bool("run_once", cfg.Mode.RunOnce).
+			Msg("Update-on-container-start has no effect with run-once")
+	}
+
+	// A run-once Watchtower makes one update of every container and follows
+	// no schedule.
+	if cfg.Schedule.ContainerSchedules && cfg.Mode.RunOnce {
+		log.Warn().
+			Bool("container_schedules", cfg.Schedule.ContainerSchedules).
+			Bool("run_once", cfg.Mode.RunOnce).
+			Msg("Container-schedules has no effect with run-once")
 	}
 
 	return nil

@@ -37,8 +37,9 @@ func TestRunUpdatesWithNotifications_UpdateEndKeepsPartialResults(t *testing.T) 
 		// newContext returns the session's context and the wait for the
 		// replacement to become healthy, which ends the session.
 		newContext func(t *testing.T) (context.Context, func())
-		// wantMetric is the metric the session returns. A failed scan ends
-		// with scan_failed for subscribers, any other with scan_completed.
+		// wantMetric holds the counts of the metric the session returns. A
+		// failed scan ends with scan_failed for subscribers, any other with
+		// scan_completed.
 		wantMetric *metrics.Metric
 	}{
 		{
@@ -93,16 +94,18 @@ func TestRunUpdatesWithNotifications_UpdateEndKeepsPartialResults(t *testing.T) 
 				client := newMockClient(t)
 				client.EXPECT().ListContainers(mock.Anything, mock.Anything).
 					Return([]*container.Container{first, second}, nil).Once()
-				client.EXPECT().IsContainerStale(mock.Anything, mock.Anything, mock.Anything).
+				client.EXPECT().IsContainerStale(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 					Return(true, container.ImageID("sha256:new"), "", nil).Times(2)
 				client.EXPECT().GetImageAnnotations(mock.Anything, mock.Anything).Return(oci.Annotations{})
 
 				// Only one container is replaced. The session ends while waiting
 				// for the replacement to become healthy, so the rolling restart
 				// stops before the other container.
-				client.EXPECT().StopAndRemoveContainer(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
-				client.EXPECT().CreateContainer(mock.Anything, mock.Anything).Return(newID, nil).Once()
+				client.EXPECT().CreateContainer(mock.Anything, mock.Anything, mock.Anything).Return(newID, nil).Once()
+				client.EXPECT().StopContainer(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+				client.EXPECT().RenameContainer(mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(2)
 				client.EXPECT().StartContainerByID(mock.Anything, newID).Return(nil).Once()
+				client.EXPECT().RemoveContainer(mock.Anything, mock.Anything).Return(nil).Once()
 				client.EXPECT().WaitForContainerHealthy(mock.Anything, newID, mock.Anything).
 					RunAndReturn(func(context.Context, container.ContainerID, time.Duration) error {
 						endSession()
@@ -133,6 +136,9 @@ func TestRunUpdatesWithNotifications_UpdateEndKeepsPartialResults(t *testing.T) 
 					Update:           updateParams.Params{RollingRestart: true, Cleanup: true},
 				})
 
+				assert.Len(t, metric.Containers, 1, "the metric lists the replaced container")
+
+				metric.Containers = nil
 				assert.Equal(t, tt.wantMetric, metric)
 
 				require.Len(t, batch.sent, 1, "one notification is sent")

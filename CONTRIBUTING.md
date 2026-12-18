@@ -54,29 +54,52 @@ Replace *`USERNAME`* with the GitHub account that holds your fork.
 
 ## Linting
 
-Watchtower uses [Golangci-lint](https://golangci-lint.run/) to help maintain code quality.
-The configuration file can be found at `build/golangci-lint/golangci-lint.yaml`.
-It can be installed locally using the following [instructions](https://golangci-lint.run/docs/welcome/install/local/).
-
-The preferred method of using the linter is the following task:
+Run Golangci-lint and betteralign with the following task, which applies the project configuration of each one:
 
 ```bash
 task lint
 ```
 
-This runs Golangci-lint with the project configuration and applies automatic fixes where possible (for example, `modernize` rewrites).
-It also checks struct field order with [betteralign](https://github.com/dkorunic/betteralign), which can be installed with:
-
-```bash
-go install github.com/dkorunic/betteralign/cmd/betteralign@latest
-```
-
-A struct whose field order must stay fixed, such as one that mirrors an external binary layout, opts out with a `// betteralign:ignore` comment on its opening-brace line.
 To check for issues without modifying any files, run:
 
 ```bash
 task lint:check
 ```
+
+### Golangci-lint
+
+Watchtower uses [Golangci-lint](https://golangci-lint.run/) to help maintain code quality.
+The `build/golangci-lint/golangci-lint.yaml` file holds its configuration.
+Install it locally by following its [local installation instructions](https://golangci-lint.run/docs/welcome/install/local/).
+
+`task lint` runs Golangci-lint and applies automatic fixes where possible, such as `modernize` rewrites.
+
+### Betteralign
+
+`task lint` also checks struct field order with [betteralign](https://github.com/dkorunic/betteralign), which you can install with:
+
+```bash
+go install github.com/dkorunic/betteralign/cmd/betteralign@latest
+```
+
+Add a `// betteralign:ignore` comment to the opening-brace line of a struct whose field order must not change, such as one that mirrors an external binary layout.
+
+### Vale
+
+Watchtower uses [Vale](https://vale.sh/) to check the prose in the docs and Go comments.
+The `.vale.ini` file at the repository root contains its configuration.
+Install Vale with a package manager, as its [installation guide](https://vale.sh/docs/install) describes.
+A build from `go install` can't download the grammar Vale uses to read Go comments.
+
+Check the prose with the following task.
+It runs `vale sync` to install the configured style packages and grammar the first time and again after the configuration changes:
+
+```bash
+task lint:prose
+```
+
+The task reports every alert in the repository, including findings in older text.
+CI runs Vale on each pull request and fails on a warning or an error in the lines the pull request adds.
 
 ## Formatting
 
@@ -86,19 +109,11 @@ The following task formats the codebase with Golangci-lint and orders struct fie
 task fmt
 ```
 
-Swagger annotation comments are formatted separately with the [swag](https://github.com/swaggo/swag) CLI, which is pinned as a Go tool in `go.mod`:
+## HTTP API
 
-```bash
-task swag:fmt
-```
-
-After changing API annotations, regenerate the Swagger documents in `internal/api/swagger/` and commit them.
-CI fails when the committed documents differ from freshly generated ones, which `task swag:check` reproduces locally:
-
-```bash
-task swag:gen
-task swag:check
-```
+The API's OpenAPI document is generated at run time from the Go types of the handlers, so there is nothing to regenerate after a change.
+A snapshot of the document is kept in `internal/api/testdata/http-api-openapi.golden`, and a test fails when the API's contract no longer matches it.
+After an intended change, regenerate the [golden files](#golden-files) and commit them.
 
 ## Testing
 

@@ -20,12 +20,15 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/container/filters"
 	"github.com/nicholas-fedor/watchtower/internal/container/hooks"
 	containerImage "github.com/nicholas-fedor/watchtower/internal/container/image"
+	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	"github.com/nicholas-fedor/watchtower/internal/container/oci"
 	"github.com/nicholas-fedor/watchtower/internal/container/provenance"
 	"github.com/nicholas-fedor/watchtower/internal/git"
 	"github.com/nicholas-fedor/watchtower/internal/git/semver"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
+	scheduleConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/schedule"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 	"github.com/nicholas-fedor/watchtower/internal/update/changelog"
 	"github.com/nicholas-fedor/watchtower/internal/update/cleanup"
@@ -54,16 +57,17 @@ type Client interface {
 		ctx context.Context,
 		target *container.Container,
 		policy updateConfig.Policy,
+		session *auth.Session,
 	) (bool, container.ImageID, string, error)
 	// GetImageAnnotations returns the OCI annotations of an image, or none
 	// when they cannot be read.
 	GetImageAnnotations(ctx context.Context, imageRef string) oci.Annotations
 	// GetImageDiskUsage returns the daemon's image storage usage.
 	GetImageDiskUsage(ctx context.Context) (containerClient.ImageDiskUsage, error)
-	// ListNetworkDependents returns the containers that join another
-	// container's network namespace and that the session's listing left out,
-	// such as stopped and paused ones.
-	ListNetworkDependents(ctx context.Context) ([]*container.Container, error)
+	// ListDependents returns the containers that join another container's
+	// network namespace or have a legacy link to another container, apart
+	// from those the caller listed.
+	ListDependents(ctx context.Context, listed []*container.Container) ([]*container.Container, error)
 }
 
 // stalenessCheck is the outcome of one container's staleness check, before
@@ -112,6 +116,9 @@ var (
 	errCircularDependency = errors.New("circular dependency detected")
 	// errSelfDependency indicates a container has a self-dependency.
 	errSelfDependency = errors.New("container has self-dependency")
+	// errDependentNotRecreated indicates a container is held for a dependent
+	// that is not recreated.
+	errDependentNotRecreated = errors.New("a container that depends on it is not recreated")
 	// errOldSelfDetected indicates the current container is an old
 	// Watchtower container that should not be running.
 	errOldSelfDetected = errors.New("current container is an old Watchtower container")
@@ -169,6 +176,7 @@ func update(
 	}
 
 	gitSession := rebuild.NewSession(watcher, composeApply.NewClient(config.Docker))
+	registrySession := auth.NewSession(config.Registry, rateLimiter)
 
 	// Initialize logging for the update process start.
 	log.Debug().Msg("Starting container update check")
@@ -189,10 +197,22 @@ func update(
 
 	// An old instance's container stops itself rather than run a session.
 	// This catches one restarted despite the startup check.
-	if old := currentOldInstance(allContainers, config.CurrentContainerID); old != nil {
+	if old := currentOldInstance(allContainers, config); old != nil {
 		selfupdate.RetireOldInstance(log, ctx, client, old, config.Scope, config.DetachedTimeout())
 
 		return nil, nil, errOldSelfDetected
+	}
+
+	// Recovery waits for the old-instance check, since the current instance
+	// may be replacing the container an old one would recover. The session
+	// lists the containers again after a recovery, since this listing may
+	// show a replacement that recovery removed or a recovered container's
+	// dependents bound to it under its temporary name.
+	if restart.RecoverReplaced(log, ctx, client, config) {
+		allContainers, err = client.ListContainers(ctx, filters.NoFilter)
+		if err != nil {
+			return nil, nil, err //nolint:wrapcheck // The client's error already names the failed listing.
+		}
 	}
 
 	// Initialize a slice to collect cleaned image info for cleanup after updates.
@@ -221,16 +241,7 @@ func update(
 	// Create a progress tracker for reporting scanned, updated, and skipped containers.
 	progress := &state.Progress{}
 
-	// Filter containers based on the provided filter (e.g., all, specific names).
-	// Use a non-nil empty slice so lifecycle hooks can distinguish a valid empty
-	// snapshot from an uninitialized list.
-	filteredContainers := make([]*container.Container, 0, len(allContainers))
-
-	for _, c := range allContainers {
-		if config.Filter == nil || config.Filter(c) {
-			filteredContainers = append(filteredContainers, c)
-		}
-	}
+	filteredContainers := monitoredContainers(allContainers, config.Filter)
 
 	// Prepare a list of container names and images for detailed debugging output.
 	filteredContainerNames := make([]string, len(filteredContainers))
@@ -255,12 +266,27 @@ func update(
 		return nil, cleanupImageInfos, err
 	}
 
+	// The session checks its targets alone. The other containers are still
+	// monitored, which lets them restart with a container they depend on, and
+	// their status lets the report show such an outcome.
+	targets := make([]*container.Container, 0, len(filteredContainers))
+
+	for _, c := range filteredContainers {
+		if config.Targets(c) {
+			targets = append(targets, c)
+		} else {
+			progress.AddUnchecked(log, c, config)
+		}
+	}
+
+	reportIgnoredSchedules(log, config, filteredContainers)
+
 	// Run the pre-check lifecycle hooks just before the containers are
 	// checked. A session that ends earlier runs neither these hooks nor the
 	// post-checks.
 	if config.LifecycleHooks {
 		log.Debug().Msg("Executing pre-check lifecycle hooks")
-		hooks.ExecutePreChecks(log, ctx, client, config.Filter, config.LifecycleUID, config.LifecycleGID, filteredContainers)
+		hooks.ExecutePreChecks(log, ctx, client, config.Filter, config.LifecycleUID, config.LifecycleGID, targets)
 	}
 
 	// A failed check of Watchtower's own image delays the end of a run-once
@@ -270,10 +296,10 @@ func update(
 		ctx,
 		client,
 		config,
-		rateLimiter,
+		registrySession,
 		gitSession,
 		progress,
-		filteredContainers,
+		targets,
 	)
 	if err != nil {
 		return progress.Report(log), cleanupImageInfos, err
@@ -305,6 +331,10 @@ func update(
 		&cleanupImageInfos,
 		progress,
 	)
+
+	// A restarted container without image cleanup keeps the image it ran.
+	cleanupImageInfos = cleanup.RemovableImages(cleanupImageInfos, allContainersToRestart, config.Policy)
+
 	if err != nil {
 		return progress.Report(log), cleanupImageInfos, err
 	}
@@ -319,7 +349,7 @@ func update(
 			log,
 			ctx,
 			client,
-			config.Filter,
+			postCheckFilter(config, targets),
 			config.LifecycleUID,
 			config.LifecycleGID,
 			nil,
@@ -353,32 +383,86 @@ func update(
 	return progress.Report(log), cleanupImageInfos, nil
 }
 
-// currentOldInstance returns the current container when it is an old
-// Watchtower instance with the watchtower-old- name prefix.
+// reportIgnoredSchedules warns about each monitored container whose schedule
+// label has no effect because the container-schedules configuration option is
+// off. It warns about a container once and logs it at debug after that.
+//
+// A run-once session skips the report, because run-once ignores schedules
+// whether the option is on or off.
+//
+// Parameters:
+//   - log: Process logger.
+//   - config: Session parameters.
+//   - monitored: The monitored containers.
+func reportIgnoredSchedules(log *zerolog.Logger, config updateParams.Params, monitored []*container.Container) {
+	if config.ContainerSchedules || config.RunOnce {
+		return
+	}
+
+	for _, c := range monitored {
+		// An empty label counts as unset, as it does with the option on.
+		value, _ := c.GetLabel(labels.Schedule)
+
+		schedule := scheduleConfig.Normalize(value)
+		if schedule == "" {
+			continue
+		}
+
+		log.WithLevel(scanProblems.Level("ignored schedule", string(c.ID()))).
+			Str("container", c.Name()).
+			Str("label", labels.Schedule).
+			Str("value", schedule).
+			Msg(logging.IgnoredScheduleLabel)
+	}
+}
+
+// postCheckFilter returns the filter that selects the containers for the
+// post-check hooks from a new listing.
+//
+// The hooks run in the session's targets. The filter selects them by name,
+// because a replacement keeps its container's name under a new ID.
+//
+// Parameters:
+//   - config: Update parameters.
+//   - targets: The monitored containers the session targets.
+//
+// Returns:
+//   - filters.Filter: The session's filter, limited to the targets when the
+//     session checks only some containers.
+func postCheckFilter(config updateParams.Params, targets []*container.Container) filters.Filter {
+	if config.Target == nil {
+		return config.Filter
+	}
+
+	names := make(map[string]struct{}, len(targets))
+	for _, c := range targets {
+		names[c.Name()] = struct{}{}
+	}
+
+	return func(c filters.FilterableContainer) bool {
+		_, targeted := names[c.Name()]
+
+		return targeted && (config.Filter == nil || config.Filter(c))
+	}
+}
+
+// currentOldInstance returns the session's own Watchtower container when its
+// name has an old instance's watchtower-old- prefix.
 //
 // Parameters:
 //   - containers: Every listed container.
-//   - currentID: The ID of Watchtower's own container, or empty when unknown.
+//   - config: The session's parameters, which identify its own container.
 //
 // Returns:
-//   - *container.Container: The current container, or nil when it is unknown,
-//     not listed, or not an old Watchtower instance.
-func currentOldInstance(containers []*container.Container, currentID container.ContainerID) *container.Container {
-	if currentID == "" {
+//   - *container.Container: The session's own container, or nil unless the
+//     listing holds it under an old instance's name.
+func currentOldInstance(containers []*container.Container, config updateParams.Params) *container.Container {
+	i := slices.IndexFunc(containers, config.IsOwnWatchtower)
+	if i < 0 || !container.IsSuperseded(containers[i]) {
 		return nil
 	}
 
-	i := slices.IndexFunc(containers, func(c *container.Container) bool { return c.ID() == currentID })
-	if i < 0 {
-		return nil
-	}
-
-	current := containers[i]
-	if !current.IsWatchtower() || !container.IsSuperseded(current) {
-		return nil
-	}
-
-	return current
+	return containers[i]
 }
 
 // checkDependencies builds the session's dependency graph and records the
@@ -386,7 +470,8 @@ func currentOldInstance(containers []*container.Container, currentID container.C
 //
 // A container with a dependency that names the container itself is skipped,
 // and so is every member of a circular dependency. A cycle member that also
-// names itself is reported once, as a cycle member. Each problem, and each
+// names itself is reported once, as a cycle member. Only a target's skip
+// joins the progress. Each problem, and each
 // depends-on entry that names no container, warns once and then logs at
 // debug. Unmonitored containers join the graph so that a link naming one
 // resolves to it, and is left alone, rather than to a monitored container.
@@ -434,7 +519,10 @@ func checkDependencies(
 	for _, c := range graph.CycleMembers() {
 		skipped[c.ID()] = struct{}{}
 
-		progress.AddSkipped(log, c, errCircularDependency, config)
+		if config.Targets(c) {
+			progress.AddSkipped(log, c, errCircularDependency, config)
+		}
+
 		log.WithLevel(scanProblems.Level("circular dependency", string(c.ID()))).
 			Str("container", c.Name()).
 			Str("id", c.ID().ShortID()).
@@ -450,7 +538,10 @@ func checkDependencies(
 
 		skipped[c.ID()] = struct{}{}
 
-		progress.AddSkipped(log, c, errSelfDependency, config)
+		if config.Targets(c) {
+			progress.AddSkipped(log, c, errSelfDependency, config)
+		}
+
 		log.WithLevel(scanProblems.Level("self-dependency", string(c.ID()))).
 			Str("container", c.Name()).
 			Str("id", c.ID().ShortID()).
@@ -460,8 +551,8 @@ func checkDependencies(
 	return graph, skipped, nil
 }
 
-// checkStaleness checks which monitored containers are stale and records each
-// result in the session's progress.
+// checkStaleness checks which of the session's targets are stale and records
+// each result in the session's progress.
 //
 // It skips a container already in progress, such as one the dependency phase
 // skipped. It also skips a container pinned by digest. The others are checked
@@ -474,10 +565,10 @@ func checkDependencies(
 //   - ctx: Context for cancellation and timeouts.
 //   - client: Container client for the registry staleness checks.
 //   - config: Update parameters.
-//   - rateLimiter: Rate limiter shared by registry requests.
+//   - registrySession: The scan's registry session.
 //   - gitSession: The session's Git monitor.
 //   - progress: Session progress that receives each result.
-//   - filteredContainers: The monitored containers to check.
+//   - targets: The monitored containers the session targets.
 //
 // Returns:
 //   - bool: True when a check of Watchtower's own image failed. A cooldown
@@ -490,10 +581,10 @@ func checkStaleness(
 	ctx context.Context,
 	client Client,
 	config updateParams.Params,
-	rateLimiter *ratelimit.Limiter,
+	registrySession *auth.Session,
 	gitSession *rebuild.Session,
 	progress *state.Progress,
-	filteredContainers []*container.Container,
+	targets []*container.Container,
 ) (bool, error) {
 	// Count the session's results for the summary. Workers update it under
 	// resultMu, and the candidate loop runs before any worker starts.
@@ -506,7 +597,7 @@ func checkStaleness(
 	// The containers not yet checked are reported as skipped. The partial
 	// report then does not read as a complete scan.
 	canceled := func() (bool, error) {
-		progress.SkipUnrecorded(log, filteredContainers, fmt.Errorf("update skipped: %w", ctx.Err()), config)
+		progress.SkipUnrecorded(log, targets, fmt.Errorf("update skipped: %w", ctx.Err()), config)
 
 		return false, fmt.Errorf("update canceled: %w", ctx.Err())
 	}
@@ -514,7 +605,7 @@ func checkStaleness(
 	// Prepare containers for staleness checks, skipping already-processed ones.
 	var candidates []*container.Container
 
-	for _, sourceContainer := range filteredContainers {
+	for _, sourceContainer := range targets {
 		// Check for context cancellation to enable faster shutdown during long update cycles.
 		if ctx.Err() != nil {
 			return canceled()
@@ -569,7 +660,7 @@ func checkStaleness(
 
 	// One resolver per session so sibling containers on the same upstream image
 	// share a single release tag lookup.
-	tagResolver := changelog.NewResolver(changelog.NewDigestFetcher(config.Registry, rateLimiter))
+	tagResolver := changelog.NewResolver(changelog.NewDigestFetcher(registrySession))
 
 	for _, sourceContainer := range candidates {
 		checkGroup.Go(func() error {
@@ -586,7 +677,7 @@ func checkStaleness(
 				Logger()
 			clog := &clogVal
 
-			result, err := checkContainerStaleness(log, clog, ctx, client, config, gitSession, tagResolver, sourceContainer)
+			result, err := checkContainerStaleness(log, clog, ctx, client, config, registrySession, gitSession, tagResolver, sourceContainer)
 			if err != nil {
 				return err
 			}
@@ -617,7 +708,7 @@ func checkStaleness(
 
 	// Log the summary of staleness checks, including total, stale, and failed counts.
 	log.Debug().
-		Int("total", len(filteredContainers)).
+		Int("total", len(targets)).
 		Int("stale", tally.stale).
 		Int("failed", tally.failed).
 		Msg("Completed container staleness check")
@@ -628,11 +719,11 @@ func checkStaleness(
 // checkContainerStaleness checks whether one container is stale and will be
 // updated, without recording the result.
 //
-// A Watchtower container is not checked when self-updates are skipped. A
-// Git-watched container is checked against its remote. Any other container is
-// checked against its registry. For a container that will be updated, it also
-// checks that the container can be recreated. It then resolves the latest
-// image's metadata for the report.
+// It skips a Watchtower container that [updateParams.Params.ChecksImage] leaves
+// out. It checks a Git-watched container against its remote and any other
+// container against its registry. For a container the session updates, it
+// also checks that the session can recreate the container. It then resolves
+// the metadata of the image the check found, for the report.
 //
 // Parameters:
 //   - log: Process logger.
@@ -640,6 +731,7 @@ func checkStaleness(
 //   - ctx: Context for cancellation and timeouts.
 //   - client: Container client for the registry staleness check.
 //   - config: Update parameters.
+//   - registrySession: The scan's registry session.
 //   - gitSession: The session's Git monitor.
 //   - tagResolver: The session's release tag lookup.
 //   - sourceContainer: Container to check.
@@ -653,6 +745,7 @@ func checkContainerStaleness(
 	ctx context.Context,
 	client Client,
 	config updateParams.Params,
+	registrySession *auth.Session,
 	gitSession *rebuild.Session,
 	tagResolver *changelog.Resolver,
 	sourceContainer *container.Container,
@@ -665,9 +758,9 @@ func checkContainerStaleness(
 
 	// Determine if the container is stale and needs updating.
 	switch {
-	case sourceContainer.IsWatchtower() && config.SkipSelfUpdate:
-		// Self-updates are skipped, so Watchtower's own container is not
-		// checked and stays fresh.
+	case !config.ChecksImage(sourceContainer):
+		// The session leaves this Watchtower container alone. It skips the
+		// check and reports the container as fresh.
 	case gitSession.Watching(log, sourceContainer, config):
 		// A Git-watched container is stale when its remote ref has advanced
 		// past the revision it runs. The check returns a Git image ID for the
@@ -684,6 +777,7 @@ func checkContainerStaleness(
 			ctx,
 			sourceContainer,
 			config.Policy,
+			registrySession,
 		)
 	}
 
@@ -695,8 +789,8 @@ func checkContainerStaleness(
 	}
 
 	// For fresh containers, set newestImage to current image ID for proper categorization.
-	// (The cooldown decision happens in the image client's PullImage, after the
-	// digest staleness check and before any layer is pulled.)
+	// The image client applies the cooldown after the registry digest check
+	// and before any layer is pulled.
 	if !result.stale {
 		result.newestImage = sourceContainer.ImageID()
 	}
@@ -706,8 +800,9 @@ func checkContainerStaleness(
 	shouldUpdate := staleness.ShouldUpdate(sourceContainer, result.stale, config) &&
 		(!gitWatched || rebuild.Allowed(sourceContainer, config.Policy))
 
-	// Log when skipping Watchtower self-update in run-once mode.
-	if result.stale && sourceContainer.IsWatchtower() && config.RunOnce {
+	// Log when a run-once session skips the self-update that its own newer
+	// image would start.
+	if result.stale && config.RunOnce && config.IsOwnWatchtower(sourceContainer) {
 		clog.Info().Msg(logging.SelfUpdateSkippedRunOnce)
 	}
 
@@ -838,9 +933,8 @@ func recordStalenessCheck(
 			skipFailedUpdateCheck(log, clog, progress, sourceContainer, result.checkErr, config)
 		}
 
-		// Watchtower's own image is checked only when the session does not
-		// skip self-updates, so a failed check of it is a failed self-update
-		// pull.
+		// A run-once session checks no Watchtower image but its own. A failed
+		// check of that image delays the session's exit.
 		if sourceContainer.IsWatchtower() && !deferred {
 			tally.watchtowerPullFailed = true
 		}
@@ -920,17 +1014,18 @@ func skipFailedUpdateCheck(
 // it. The list leaves out the containers that Compose already recreated and
 // the no-restart Git builds. The containers the dependency phase skipped are
 // kept out of the sorts and the implicit restarts. They are placed after the
-// other monitored containers. A container that joins the network namespace of
-// a container on the list is rebound and placed after it, whether or not it
-// is monitored or running. That includes a container that Compose created in
-// the rebuilds.
+// other monitored containers. Watchtower rebinds each container that joins
+// the network namespace of a container on the list or has a legacy link to it
+// and places it after that container, whatever the container's state and
+// selection. That includes a container that Compose created in the
+// rebuilds.
 //
 // Parameters:
 //   - log: Process logger.
 //   - ctx: Context for cancellation and timeouts.
 //   - client: Container client for the Git image builds, the listing of
-//     stopped network dependents, and the inspection of the containers Compose
-//     created.
+//     dependents outside the session's listing, and the inspection of the
+//     containers Compose created.
 //   - config: Update parameters.
 //   - gitSession: The session's Git monitor.
 //   - progress: Session progress that receives the rebuild results.
@@ -942,7 +1037,7 @@ func skipFailedUpdateCheck(
 //
 // Returns:
 //   - []*container.Container: The containers to restart, in restart order.
-//   - error: Non-nil when a dependency sort or the listing of stopped network
+//   - error: Non-nil when a dependency sort or the listing of network
 //     dependents fails.
 func planRestarts(
 	log *zerolog.Logger,
@@ -1010,9 +1105,43 @@ func planRestarts(
 	var unlistedDependents []*container.Container
 
 	if len(allContainersToRestart) > 0 {
-		unlistedDependents, err = client.ListNetworkDependents(ctx)
+		unlistedDependents, err = client.ListDependents(ctx, allContainers)
 		if err != nil {
 			return nil, err //nolint:wrapcheck // The client's error already names the failed listing.
+		}
+	}
+
+	listed := slices.Concat(allContainers, unlistedDependents)
+
+	// A container stays in place while a dependent that is not recreated, such
+	// as a job run in its network namespace, depends on it. Recreating it would
+	// leave the dependent on a removed namespace, link, or volume. The holds come
+	// before the rebuilds, so a Compose apply leaves a held container alone too.
+	held := implicitrestart.Hold(log,
+		graph,
+		allContainers,
+		filteredContainers,
+		config,
+		skipped,
+		gitSession.BuildOnlyIDs(allContainersToRestart, config),
+		listed,
+	)
+
+	heldIDs := make(map[container.ContainerID]struct{}, len(held))
+	for _, h := range held {
+		heldIDs[h.Container.ID()] = struct{}{}
+	}
+
+	excluded := make(map[container.ContainerID]struct{}, len(skipped)+len(heldIDs))
+	maps.Copy(excluded, skipped)
+	maps.Copy(excluded, heldIDs)
+
+	if len(held) > 0 {
+		allContainersToRestart = implicitrestart.Reconcile(log, graph, allContainers, filteredContainers, config, excluded)
+
+		err = graph.Sort(log, allContainersToRestart)
+		if err != nil {
+			return nil, sortFailed(log, "Failed to sort all containers to restart by dependencies", err)
 		}
 	}
 
@@ -1029,12 +1158,17 @@ func planRestarts(
 	progress.UpdateFailed(log, gitFailed)
 
 	// Work out the implicit restarts again without the failed rebuilds, which are no longer stale.
-	// Their dependents then stay running. The skipped containers stay out, as in the first pass.
+	// Their dependents then stay running. The skipped and held containers stay out of the restarts.
 	// No-restart builds stay out because every container in the plan is stopped.
 	noRestartBuilds := gitSession.NoRestartBuiltIDs(config)
-	excluded := make(map[container.ContainerID]struct{}, len(skipped)+len(noRestartBuilds))
 	maps.Copy(excluded, noRestartBuilds)
-	maps.Copy(excluded, skipped)
+
+	notRebound := maps.Clone(noRestartBuilds)
+	if notRebound == nil {
+		notRebound = make(map[container.ContainerID]struct{}, len(heldIDs))
+	}
+
+	maps.Copy(notRebound, heldIDs)
 
 	allContainersToRestart = implicitrestart.Reconcile(
 		log,
@@ -1050,16 +1184,19 @@ func planRestarts(
 		return nil, sortFailed(log, "Failed to sort all containers to restart by dependencies", err)
 	}
 
-	// The containers that join the namespace of a container Compose applied
-	// are rebound too, so this comes before the applied ones are left out.
-	// A container the dependency phase skipped is still rebound, since it
-	// keeps the image it runs and would lose its network otherwise. A
-	// no-restart build keeps running as it is.
+	// The containers that need a container Compose applied are rebound too,
+	// which happens before the plan drops the applied ones. That includes a
+	// container a failed or unmatched apply replaced, which left the plan
+	// earlier. A container the dependency phase skipped is still rebound, since
+	// it keeps the image it runs and would otherwise stay bound to the removed
+	// container. A no-restart build and a held container keep running as they
+	// are.
 	allContainersToRestart = implicitrestart.Rebind(log,
 		graph,
-		allContainersToRestart,
-		slices.Concat(allContainers, unlistedDependents),
-		noRestartBuilds,
+		gitSession.IncludeApplied(allContainersToRestart, allContainers),
+		listed,
+		config,
+		notRebound,
 	)
 
 	// Compose already recreated the containers it applied. Do not recreate
@@ -1073,12 +1210,38 @@ func planRestarts(
 	// rebound. A container that joins an applied container is left alone
 	// because Compose created it against that container's replacement, which
 	// is not on the list.
+	var composeCreated []*container.Container
+
 	if ids := gitSession.ComposeContainerIDs(); len(ids) > 0 && len(allContainersToRestart) > 0 {
-		composeCreated := inspectUnlisted(log, ctx, client, ids, allContainers)
+		composeCreated = inspectUnlisted(log, ctx, client, ids, allContainers)
 		if len(composeCreated) > 0 {
-			allContainersToRestart = implicitrestart.Rebind(log, graph, allContainersToRestart, composeCreated, nil)
+			allContainersToRestart = implicitrestart.Rebind(log, graph, allContainersToRestart, composeCreated, config, heldIDs)
 		}
 	}
+
+	// The containers Compose created did not exist when the holds were
+	// decided. The session checks the plan again for a running dependent that
+	// Watchtower doesn't recreate. That check leaves out the containers Compose
+	// replaced, since they no longer run whatever their listing says.
+	allContainersToRestart, heldLate := implicitrestart.ExcludeHeld(
+		graph,
+		allContainersToRestart,
+		slices.Concat(gitSession.ExcludeApplied(listed), composeCreated),
+	)
+	held = append(held, heldLate...)
+
+	skips := make(map[container.ContainerID]error, len(held))
+
+	for _, h := range held {
+		skips[h.Container.ID()] = fmt.Errorf("%w: %s", errDependentNotRecreated, h.Dependent.Name())
+
+		log.WithLevel(scanProblems.Level("dependent not recreated", string(h.Container.ID()), string(h.Dependent.ID()))).
+			Str("container", h.Container.Name()).
+			Str("dependent", h.Dependent.Name()).
+			Msg(logging.DependentNotRecreated)
+	}
+
+	progress.UpdateSkipped(log, skips)
 
 	return allContainersToRestart, nil
 }
@@ -1158,6 +1321,30 @@ func inspectUnlisted(
 	}
 
 	return inspected
+}
+
+// monitoredContainers returns the containers of allContainers that the filter
+// selects, or every container for a nil filter.
+//
+// The result is never nil, so lifecycle hooks can tell an empty selection from
+// an uninitialized list.
+//
+// Parameters:
+//   - allContainers: Every listed container.
+//   - filter: The container filter, or nil for every container.
+//
+// Returns:
+//   - []*container.Container: The monitored containers, in listed order.
+func monitoredContainers(allContainers []*container.Container, filter filters.Filter) []*container.Container {
+	monitored := make([]*container.Container, 0, len(allContainers))
+
+	for _, c := range allContainers {
+		if filter == nil || filter(c) {
+			monitored = append(monitored, c)
+		}
+	}
+
+	return monitored
 }
 
 // unmonitoredContainers returns the containers of allContainers that are not

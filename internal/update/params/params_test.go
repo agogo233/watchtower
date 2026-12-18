@@ -11,8 +11,10 @@ import (
 	dockerImage "github.com/moby/moby/api/types/image"
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
+	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	"github.com/nicholas-fedor/watchtower/internal/observability/events"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
+	"github.com/nicholas-fedor/watchtower/internal/testutil/containerfixture"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/modelfixture"
 )
 
@@ -112,6 +114,105 @@ func TestParams_DetachedStopTimeout(t *testing.T) {
 
 			got := Params{Timeout: tt.timeout}.DetachedStopTimeout(stopTimeoutContainer(tt.own))
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestParams_AllowsRecreate verifies that the session recreates no Watchtower
+// container except for its own self-update, which a run-once session never
+// runs, and that it may recreate any other container. It also verifies that
+// the session checks the image of every container it may recreate. A run-once
+// session also checks its own Watchtower container unless it skips
+// self-updates.
+func TestParams_AllowsRecreate(t *testing.T) {
+	t.Parallel()
+
+	watchtower := modelfixture.Container(
+		containerfixture.WithID("own-id"),
+		containerfixture.WithLabels(map[string]string{labels.Watchtower: "true"}),
+	)
+	app := modelfixture.Container(containerfixture.WithID("app-id"))
+
+	for _, tt := range []struct {
+		name   string
+		params Params
+		c      *container.Container
+		// wantRecreate holds the expected AllowsRecreate result.
+		wantRecreate bool
+		// wantChecks holds the expected ChecksImage result.
+		wantChecks bool
+	}{
+		{name: "own container", params: Params{CurrentContainerID: "own-id"}, c: watchtower, wantRecreate: true, wantChecks: true},
+		{name: "own container unknown", params: Params{}, c: watchtower, wantRecreate: true, wantChecks: true},
+		{name: "another instance", params: Params{CurrentContainerID: "other-id"}, c: watchtower},
+		{name: "self-updates off", params: Params{CurrentContainerID: "own-id", SkipSelfUpdate: true}, c: watchtower},
+		{name: "other container with self-updates off", params: Params{SkipSelfUpdate: true}, c: app, wantRecreate: true, wantChecks: true},
+		{name: "run-once", params: Params{CurrentContainerID: "own-id", RunOnce: true}, c: watchtower, wantChecks: true},
+		{name: "run-once with self-updates off", params: Params{CurrentContainerID: "own-id", RunOnce: true, SkipSelfUpdate: true}, c: watchtower},
+		{name: "another instance in run-once", params: Params{CurrentContainerID: "other-id", RunOnce: true}, c: watchtower},
+		{name: "run-once with own container unknown", params: Params{RunOnce: true}, c: watchtower},
+		{name: "other container in run-once", params: Params{RunOnce: true}, c: app, wantRecreate: true, wantChecks: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.wantRecreate, tt.params.AllowsRecreate(tt.c), "AllowsRecreate")
+			assert.Equal(t, tt.wantChecks, tt.params.ChecksImage(tt.c), "ChecksImage")
+		})
+	}
+}
+
+// TestParams_Targets checks that the session targets every container unless it
+// has a selector, which then decides.
+func TestParams_Targets(t *testing.T) {
+	t.Parallel()
+
+	app := modelfixture.Container(containerfixture.WithID("app-id"))
+	other := modelfixture.Container(containerfixture.WithID("other-id"))
+
+	onlyApp := Params{Target: func(c *container.Container) bool {
+		return c.ID() == "app-id"
+	}}
+
+	assert.True(t, Params{}.Targets(app), "no selector")
+	assert.True(t, onlyApp.Targets(app), "selected")
+	assert.False(t, onlyApp.Targets(other), "not selected")
+}
+
+// TestParams_SelfUpdates checks that the session counts a Watchtower container
+// as its own when its ID matches the session's known current ID and that it
+// self-updates that container alone. Turning self-updates off or running once
+// prevents the self-update but leaves the container the session's own.
+func TestParams_SelfUpdates(t *testing.T) {
+	t.Parallel()
+
+	watchtower := modelfixture.Container(
+		containerfixture.WithID("own-id"),
+		containerfixture.WithLabels(map[string]string{labels.Watchtower: "true"}),
+	)
+	unlabeled := modelfixture.Container(containerfixture.WithID("own-id"))
+
+	for _, tt := range []struct {
+		name   string
+		params Params
+		c      *container.Container
+		// wantOwn holds the expected IsOwnWatchtower result.
+		wantOwn bool
+		// wantSelfUpdates holds the expected SelfUpdates result.
+		wantSelfUpdates bool
+	}{
+		{name: "own container", params: Params{CurrentContainerID: "own-id"}, c: watchtower, wantOwn: true, wantSelfUpdates: true},
+		{name: "own container without the Watchtower label", params: Params{CurrentContainerID: "own-id"}, c: unlabeled},
+		{name: "own container unknown", params: Params{}, c: watchtower},
+		{name: "another instance", params: Params{CurrentContainerID: "other-id"}, c: watchtower},
+		{name: "self-updates off", params: Params{CurrentContainerID: "own-id", SkipSelfUpdate: true}, c: watchtower, wantOwn: true},
+		{name: "run-once", params: Params{CurrentContainerID: "own-id", RunOnce: true}, c: watchtower, wantOwn: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.wantOwn, tt.params.IsOwnWatchtower(tt.c), "IsOwnWatchtower")
+			assert.Equal(t, tt.wantSelfUpdates, tt.params.SelfUpdates(tt.c), "SelfUpdates")
 		})
 	}
 }

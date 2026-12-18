@@ -25,7 +25,7 @@ A container is monitored only if it passes every filter in the chain. The filter
 !!! Note
     - If an image name pattern is configured, then Watchtower will exclusively manage only the respective container(s).
     - If a container name is provided as an argument, then Watchtower will exclusively manage only the specified container(s).
-    - A container these filters exclude is still recreated when it joins the network of a container Watchtower recreates, with the exceptions listed in [Containers Sharing a Recreated Container's Network](../../advanced-features/linked-containers/index.md#containers_sharing_a_recreated_containers_network).
+    - A container these filters exclude is still recreated when it joins the network of a container Watchtower recreates or has a legacy link to it, with the exceptions listed in [Linked Containers](../../advanced-features/linked-containers/index.md).
 
 !!! Note "All criteria must be satisfied"
     A container must pass **every** filter in the chain to be monitored. If any single filter rejects it, the container is excluded.
@@ -117,7 +117,7 @@ To exclude a container, set the label to `false`:
 
 ## Monitor-Only Mode
 
-Individual containers can be set to [monitor-only mode](../../configuration/update-behavior/index.md#monitor_only), where Watchtower checks for updates and sends notifications but does not recreate the container. The exception is a container that joins the network of a container Watchtower recreates, which is recreated with its own image (see [Containers Sharing a Recreated Container's Network](../../advanced-features/linked-containers/index.md#containers_sharing_a_recreated_containers_network)).
+You can set individual containers to [monitor-only mode](../../configuration/update-behavior/index.md#monitor_only), where Watchtower checks for updates and sends notifications but does not recreate the container. The exception is a container that joins the network of a container Watchtower recreates or has a legacy link to one. Watchtower recreates it with its own image (see [Linked Containers](../../advanced-features/linked-containers/index.md)).
 
 Set the `com.centurylinklabs.watchtower.monitor-only` label to `true` on the container:
 
@@ -156,7 +156,7 @@ Pass container names as positional arguments to Watchtower.
 When provided, only containers matching at least one name are monitored.
 
 !!! Warning
-    - Dependencies on containers that are not named are ignored. See [Dependencies on Unmonitored Containers](../../advanced-features/linked-containers/index.md#dependencies_on_unmonitored_containers).
+    - Dependencies on containers that are not named are ignored. See [Linked Containers](../../advanced-features/linked-containers/index.md).
 
 <!-- markdownlint-disable -->
 === "Docker Compose"
@@ -349,7 +349,7 @@ Use the [skip image names](../../configuration/container-selection/index.md#skip
 ## Monitoring Scopes
 
 Scopes allow multiple Watchtower instances to run on the same Docker host without interfering with each other.
-Each instance manages only the containers within its scope, apart from a container that joins the network of a container it recreates (see [Containers Sharing a Recreated Container's Network](../../advanced-features/linked-containers/index.md#containers_sharing_a_recreated_containers_network)).
+Each instance manages the containers within its scope. It also recreates a container outside its scope that joins the network of a container it recreates or has a legacy link to one (see [Linked Containers](../../advanced-features/linked-containers/index.md)).
 
 1. Use the [scope filter](../../configuration/container-selection/index.md#scope_filter) option to define a scope.
 2. Then, use the `com.centurylinklabs.watchtower.scope` label on containers to assign them to that scope.
@@ -515,7 +515,7 @@ With [label precedence](../../configuration/container-selection/index.md#label_p
 | true                                                                                  | true            | false         | true              |
 | true                                                                                  | false           | true          | false             |
 
-This applies to the [`monitor-only`](../../configuration/update-behavior/index.md#monitor_only) and [`no-pull`](../../configuration/update-behavior/index.md#disable_image_pulling) configuration options.
+This applies to the [`monitor-only`](../../configuration/update-behavior/index.md#monitor_only), [`no-pull`](../../configuration/update-behavior/index.md#disable_image_pulling), [`enable-changelog`](../../configuration/update-behavior/index.md#changelog_links), and [`cleanup`](../../configuration/update-behavior/index.md#cleanup_old_images) configuration options.
 
 ## Complete Configuration Reference
 
@@ -542,6 +542,9 @@ This applies to the [`monitor-only`](../../configuration/update-behavior/index.m
 | `com.centurylinklabs.watchtower.enable`                                                   | true / false                    | Enable or disable management                                                                                               |
 | `com.centurylinklabs.watchtower.monitor-only`                                             | true / false                    | Monitor without updating                                                                                                   |
 | `com.centurylinklabs.watchtower.no-pull`                                                  | true / false                    | Skip image pulls                                                                                                           |
+| `com.centurylinklabs.watchtower.cleanup`                                                  | true / false                    | Remove the container's old image after an update                                                                           |
+| `com.centurylinklabs.watchtower.update-on-container-start`                                | true / false                    | Set to false to skip the update when the container first starts                                                            |
+| `com.centurylinklabs.watchtower.schedule`                                                 | cron expression                 | Check this container on its own schedule (requires `--container-schedules`)                                                |
 | `com.centurylinklabs.watchtower.scope`                                                    | any string                      | Assign to a monitoring scope                                                                                               |
 | `com.centurylinklabs.watchtower.depends-on`                                               | comma-separated names           | Declare container dependencies                                                                                             |
 | `com.centurylinklabs.watchtower.cooldown-delay`                                           | duration string                 | Minimum image age before updating                                                                                          |

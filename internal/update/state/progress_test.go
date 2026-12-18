@@ -429,10 +429,10 @@ func TestProgress_AddScanned(t *testing.T) {
 	}
 }
 
-// TestProgress_Holder verifies that a container is held by its own status or
-// by the status of the container it replaced earlier in the session. An empty
+// TestProgress_StatusOf verifies that a container is tracked by its own status
+// or by the status of the container it replaced earlier in the session. An empty
 // ID never matches a status without a new container.
-func TestProgress_Holder(t *testing.T) {
+func TestProgress_StatusOf(t *testing.T) {
 	t.Parallel()
 
 	progress := Progress{
@@ -442,23 +442,23 @@ func TestProgress_Holder(t *testing.T) {
 
 	tests := []struct {
 		containerID container.ContainerID
-		wantHolder  container.ContainerID
+		wantStatus  container.ContainerID
 	}{
-		{containerID: "cont1", wantHolder: "cont1"},
-		{containerID: "cont2", wantHolder: "cont2"},
-		{containerID: "new1", wantHolder: "cont1"},
-		{containerID: "other", wantHolder: ""},
-		{containerID: "", wantHolder: ""},
+		{containerID: "cont1", wantStatus: "cont1"},
+		{containerID: "cont2", wantStatus: "cont2"},
+		{containerID: "new1", wantStatus: "cont1"},
+		{containerID: "other", wantStatus: ""},
+		{containerID: "", wantStatus: ""},
 	}
 
 	for _, tt := range tests {
-		if tt.wantHolder == "" {
-			assert.Nil(t, progress.Holder(tt.containerID), tt.containerID)
+		if tt.wantStatus == "" {
+			assert.Nil(t, progress.StatusOf(tt.containerID), tt.containerID)
 
 			continue
 		}
 
-		assert.Same(t, progress[tt.wantHolder], progress.Holder(tt.containerID), tt.containerID)
+		assert.Same(t, progress[tt.wantStatus], progress.StatusOf(tt.containerID), tt.containerID)
 	}
 }
 
@@ -529,7 +529,7 @@ func TestProgress_UpdateFailed(t *testing.T) {
 			},
 		},
 		{
-			name: "failure of the container that replaced a held one",
+			name: "failure of the container that replaced a tracked one",
 			m: Progress{
 				"cont1": &ContainerStatus{state: UpdatedState, containerID: "cont1", newContainerID: "new1"},
 			},
@@ -641,14 +641,14 @@ func TestProgress_UpdateSkipped(t *testing.T) {
 		wantError string
 	}{
 		{
-			name:      "skip of a held container",
+			name:      "skip of a tracked container",
 			m:         Progress{"cont1": &ContainerStatus{state: ScannedState, containerID: "cont1"}},
 			skips:     map[container.ContainerID]error{"cont1": errors.New("update canceled")},
 			wantState: SkippedState,
 			wantError: "update canceled",
 		},
 		{
-			name: "skip of the container that replaced a held one keeps that one's state",
+			name: "skip of the container that replaced a tracked one keeps that one's state",
 			m: Progress{
 				"cont1": &ContainerStatus{state: UpdatedState, containerID: "cont1", newContainerID: "new1"},
 			},
@@ -1612,7 +1612,7 @@ func TestProgressRecordRestart(t *testing.T) {
 	// Compose recreated the held container as compose1 earlier in the
 	// session, and compose1 was then recreated again to rebind its network.
 	// The held status names the latest container and stays updated.
-	t.Run("container that replaced a held one", func(t *testing.T) {
+	t.Run("container that replaced a tracked one", func(t *testing.T) {
 		t.Parallel()
 
 		id := container.ContainerID("cont1")
@@ -1631,6 +1631,97 @@ func TestProgressRecordRestart(t *testing.T) {
 		assert.Equal(t, container.ContainerID("rebound1"), progress[id].NewContainerID())
 		assert.Equal(t, UpdatedState, progress[id].state)
 	})
+}
+
+// TestProgress_AddUnchecked verifies how the report treats a container whose
+// image the session did not check. The report leaves it out until a later
+// phase gives it an outcome. It then lists the container under that outcome
+// and never as scanned.
+func TestProgress_AddUnchecked(t *testing.T) {
+	t.Parallel()
+
+	// names returns the container name of each status.
+	names := func(statuses []*ContainerStatus) []string {
+		list := make([]string, 0, len(statuses))
+		for _, status := range statuses {
+			list = append(list, status.Name())
+		}
+
+		return list
+	}
+
+	tests := []struct {
+		name string
+		// outcome gives the unchecked container its outcome, if any.
+		outcome func(log *zerolog.Logger, progress Progress, c *container.Container)
+		// category returns the report list the container must appear in.
+		// Nil means the report leaves the container out.
+		category func(report *Report) []*ContainerStatus
+	}{
+		{name: "no outcome"},
+		{
+			name: "restarted",
+			outcome: func(log *zerolog.Logger, progress Progress, c *container.Container) {
+				progress.RecordRestart(log, c, "replacement")
+			},
+			category: (*Report).Restarted,
+		},
+		{
+			// A Compose apply can replace a container without reporting the
+			// replacement's image, which leaves the status with equal images.
+			name: "replaced without a known latest image",
+			outcome: func(log *zerolog.Logger, progress Progress, c *container.Container) {
+				progress.SetNewContainerID(log, c.ID(), "replacement")
+				progress.MarkForUpdate(log, c.ID())
+			},
+			category: (*Report).Updated,
+		},
+		{
+			name: "failed",
+			outcome: func(log *zerolog.Logger, progress Progress, c *container.Container) {
+				progress.UpdateFailed(log, map[container.ContainerID]error{c.ID(): assert.AnError})
+			},
+			category: (*Report).Failed,
+		},
+		{
+			name: "skipped",
+			outcome: func(log *zerolog.Logger, progress Progress, c *container.Container) {
+				progress.UpdateSkipped(log, map[container.ContainerID]error{c.ID(): assert.AnError})
+			},
+			category: (*Report).Skipped,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			log := newTestLogger(t)
+			progress := Progress{}
+			checked := modelfixture.Container(containerfixture.WithID("checked"), containerfixture.WithName("/checked"))
+			unchecked := modelfixture.Container(containerfixture.WithID("unchecked"), containerfixture.WithName("/unchecked"))
+
+			progress.AddScanned(log, checked, checked.ImageID(), updateParams.Params{})
+			progress.AddUnchecked(log, unchecked, updateParams.Params{})
+
+			if tt.outcome != nil {
+				tt.outcome(log, progress, unchecked)
+			}
+
+			report := progress.Report(log)
+
+			assert.Equal(t, []string{"checked"}, names(report.Scanned()))
+
+			if tt.category == nil {
+				assert.Equal(t, []string{"checked"}, names(report.All()))
+
+				return
+			}
+
+			assert.Equal(t, []string{"unchecked"}, names(tt.category(report)))
+			assert.ElementsMatch(t, []string{"checked", "unchecked"}, names(report.All()))
+		})
+	}
 }
 
 func TestProgressSetLatestImageMeta(t *testing.T) {

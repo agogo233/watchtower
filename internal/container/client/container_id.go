@@ -127,13 +127,14 @@ var (
 // 2. Cgroup file parsing - cgroup v1 compatible
 // 3. Hostname matching - fallback using Docker API
 //
-// A container that joins another container's network namespace sees that
-// container's hostname, hosts and resolv.conf files, so mountinfo names the
-// network container. When that container is not a Watchtower container and
-// exactly one running Watchtower container joins its network namespace, that
-// Watchtower container is the one returned. When several do and none can be
-// told apart, detection fails, since the cgroup file was already read and they
-// all report the network container's hostname.
+// A container in another container's network namespace sees the network files
+// of the container that created the namespace, also when it joins through
+// other containers. Mountinfo then names that container. When it isn't a
+// Watchtower container and one running Watchtower container is in its network
+// namespace, detection returns that Watchtower container. When more than one
+// is and their start times or names don't tell them apart, detection fails.
+// It doesn't try hostname matching then, because they all report that
+// container's hostname and it already read the cgroup file.
 //
 // The container is returned too when mountinfo detection read it from the
 // daemon, without its image info when mountinfo names it directly, so the
@@ -182,9 +183,9 @@ func GetCurrentContainerID(
 		Err(mountinfoErr).
 		Msg("Mountinfo detection failed")
 
-	// The cgroup file was already read for the joiners. They all report the
-	// network container's hostname, so hostname matching cannot tell them
-	// apart either.
+	// The cgroup file was already read for the Watchtower containers that join
+	// the network container. They all report its hostname, so hostname
+	// matching cannot tell them apart either.
 	if errors.Is(mountinfoErr, errAmbiguousOwnContainer) {
 		return "", nil, fmt.Errorf("failed to detect current container ID: %w", mountinfoErr)
 	}
@@ -245,9 +246,10 @@ func GetCurrentContainerID(
 //     Watchtower image without the Watchtower label.
 //
 // When the cgroup file names a container, as on cgroup v1 or with the host's
-// cgroup namespace, that ID is returned instead of a joiner. Otherwise the
-// joiners count as candidates for Watchtower's own container, under the rules
-// that hostname matching also follows.
+// cgroup namespace, joiningWatchtower returns that ID. Otherwise the
+// Watchtower containers that join the network namespace count as candidates
+// for Watchtower's own container, under the rules that hostname matching also
+// follows.
 //
 // Parameters:
 //   - log: Process logger.
@@ -304,15 +306,20 @@ func joiningWatchtower(
 		return mountID, nil, nil
 	}
 
-	var joiners []*container.Container
+	var candidates []*container.Container
 
 	for _, c := range watchtowers {
-		if c.JoinsNetworkOf(mounted) {
-			joiners = append(joiners, c)
+		// Docker and Podman write the resolv.conf of every container in a
+		// network namespace into the directory of the container that created
+		// the namespace, also when a container joins through others. A
+		// resolv.conf bind-mounted from the host lies in no container's
+		// directory.
+		if c.JoinsNetworkOf(mounted) || extractContainerIDFromPath(c.ResolvConfPath()) == mounted.ID() {
+			candidates = append(candidates, c)
 		}
 	}
 
-	joiner, err := ownContainer(log, fsys, joiners)
+	own, err := ownContainer(log, fsys, candidates)
 	if errors.Is(err, errNoOwnContainer) {
 		return mountID, nil, nil
 	}
@@ -325,7 +332,7 @@ func joiningWatchtower(
 		Str("network_container_id", string(mountID)).
 		Msg("Mountinfo names the network container that Watchtower joins")
 
-	return joiner.ID(), joiner, nil
+	return own.ID(), own, nil
 }
 
 // ownContainer returns the candidate that is Watchtower's own container.

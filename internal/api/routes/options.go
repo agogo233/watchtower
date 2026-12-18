@@ -19,6 +19,7 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/observability/events"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
 	mt "github.com/nicholas-fedor/watchtower/internal/observability/metrics"
+	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	updateParams "github.com/nicholas-fedor/watchtower/internal/update/params"
 	"github.com/nicholas-fedor/watchtower/internal/update/schedule"
 )
@@ -91,6 +92,9 @@ type Options struct {
 	UpdateLock *schedule.UpdateLock
 	// GitClient inspects remotes for Git-watched containers on /v1/check.
 	GitClient *git.Client
+	// RateLimiter paces the registry requests of /v1/check. It must be the
+	// limiter the update sessions use and is required whenever Client is set.
+	RateLimiter *ratelimit.Limiter
 	// RunUpdatesWithNotifications runs the scan-and-update pipeline for HTTP update requests.
 	RunUpdatesWithNotifications func(context.Context, filters.Filter, updateParams.Params) *mt.Metric
 	// FilterByImage builds an image-scoped filter for update and check requests.
@@ -232,13 +236,25 @@ func ValidateUpdateOptions(opts Options) error {
 	return nil
 }
 
-// TimeoutMiddleware returns a Fiber middleware that enforces a per-request
-// timeout for all wrapped handlers. This prevents slow Docker API calls from
-// blocking connections indefinitely.
-func TimeoutMiddleware() fiber.Handler {
+// TimeoutMiddleware returns a Fiber middleware that answers 503 when the
+// handlers after it run longer than the limit. This prevents slow Docker API
+// calls from blocking connections indefinitely.
+//
+// Parameters:
+//   - limit: How long the handlers after the middleware may run.
+//
+// Returns:
+//   - fiber.Handler: The timeout middleware.
+func TimeoutMiddleware(limit time.Duration) fiber.Handler {
 	return timeout.New(func(c fiber.Ctx) error {
 		return c.Next()
 	}, timeout.Config{
-		Timeout: handlerTimeout,
+		Timeout: limit,
+		// The timeout response is built apart from the one the handler may
+		// still be writing, so the application's error handler writes it here.
+		// The 503 then has the same body as every other error.
+		OnTimeout: func(c fiber.Ctx) error {
+			return c.App().ErrorHandler(c, fiber.ErrServiceUnavailable)
+		},
 	})
 }

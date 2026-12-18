@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -25,15 +26,19 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	dockerspec "github.com/moby/docker-image-spec/specs-go/v1"
 	dockerContainer "github.com/moby/moby/api/types/container"
+	dockerEvents "github.com/moby/moby/api/types/events"
 	dockerImage "github.com/moby/moby/api/types/image"
+	dockerMount "github.com/moby/moby/api/types/mount"
 	dockerSystem "github.com/moby/moby/api/types/system"
 	dockerClient "github.com/moby/moby/client"
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	"github.com/nicholas-fedor/watchtower/internal/container/filters"
 	containerImage "github.com/nicholas-fedor/watchtower/internal/container/image"
+	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	mockContainer "github.com/nicholas-fedor/watchtower/internal/container/mocks"
 	"github.com/nicholas-fedor/watchtower/internal/container/oci"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	dockerConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/docker"
 	registryConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/registry"
@@ -61,7 +66,7 @@ type execCase struct {
 	execID string
 	// cmd is the command to run.
 	cmd string
-	// user is the exec user the command is expected to run as.
+	// user is the exec user the command runs as.
 	user string
 	// output is what the command writes before it exits.
 	output string
@@ -90,6 +95,15 @@ type startingDaemon struct {
 	status int
 	// requests counts the requests the daemon received.
 	requests int
+}
+
+// heldNoticeWriter discards every log line and holds the write of the
+// daemon-wait notice until the test closes the release channel.
+type heldNoticeWriter struct {
+	// started closes when the notice's write begins.
+	started chan struct{}
+	// release ends the notice's write.
+	release chan struct{}
 }
 
 // expectExec expects the Docker calls of an ExecuteCommand run, stopping after a configured failure.
@@ -378,6 +392,8 @@ func TestClient(t *testing.T) {
 				api.EXPECT().ContainerRemove(mock.Anything, mockContainerID, dockerClient.ContainerRemoveOptions{Force: true}).
 					Return(dockerClient.ContainerRemoveResult{}, daemonError("server error")).Once()
 
+				expectInspect(api, mockContainerID, inspectedIn(dockerContainer.StateExited), nil)
+
 				err := (&Client{log: newTestLogger(t), api: api}).StopAndRemoveContainer(t.Context(), running(), time.Second)
 				require.ErrorContains(t, err, "failed to remove container: Error response from daemon: server error")
 			})
@@ -400,7 +416,7 @@ func TestClient(t *testing.T) {
 			})
 		})
 
-		t.Run("removing a rebound container with remove-volumes", func(t *testing.T) {
+		t.Run("removing a container recreated for another container with remove-volumes", func(t *testing.T) {
 			t.Parallel()
 
 			t.Run("should keep its volumes for the replacement", func(t *testing.T) {
@@ -410,12 +426,12 @@ func TestClient(t *testing.T) {
 				api.EXPECT().ContainerRemove(mock.Anything, mockContainerID, dockerClient.ContainerRemoveOptions{Force: true}).
 					Return(dockerClient.ContainerRemoveResult{}, nil).Once()
 
-				rebound := modelfixture.Container(containerfixture.WithContainerState(dockerContainer.State{Running: false}))
-				rebound.SetRebinding(true)
+				linked := modelfixture.Container(containerfixture.WithContainerState(dockerContainer.State{Running: false}))
+				linked.SetLinkedToRestarting(true)
 
 				client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: true}
 
-				err := client.StopAndRemoveContainer(t.Context(), rebound, time.Second)
+				err := client.StopAndRemoveContainer(t.Context(), linked, time.Second)
 				require.NoError(t, err)
 			})
 		})
@@ -423,13 +439,14 @@ func TestClient(t *testing.T) {
 		t.Run("stopping a container with AutoRemove enabled", func(t *testing.T) {
 			t.Parallel()
 
-			t.Run("should skip removal after stopping a running container", func(t *testing.T) {
+			t.Run("should wait for Docker to remove a running container", func(t *testing.T) {
 				t.Parallel()
 
 				// Docker removes an AutoRemove container after it stops, so
-				// only the stop is expected.
+				// the client waits for that instead of removing it.
 				api := newDockerAPI(t)
 				expectStop(api, mockContainerID, 1, nil)
+				expectWait(api, &removedWait, nil)
 
 				source := modelfixture.Container(
 					containerfixture.WithContainerState(dockerContainer.State{Running: true}),
@@ -543,6 +560,33 @@ func TestClient(t *testing.T) {
 		})
 	})
 
+	t.Run("removing a container that does not run", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("removes it without force", func(t *testing.T) {
+			t.Parallel()
+
+			api := newDockerAPI(t)
+			api.EXPECT().ContainerRemove(mock.Anything, mockContainerID, dockerClient.ContainerRemoveOptions{}).
+				Return(dockerClient.ContainerRemoveResult{}, nil).Once()
+
+			err := (&Client{log: newTestLogger(t), api: api}).RemoveStoppedContainer(t.Context(), modelfixture.Container())
+			require.NoError(t, err)
+		})
+
+		t.Run("removes its anonymous volumes with remove-volumes", func(t *testing.T) {
+			t.Parallel()
+
+			api := newDockerAPI(t)
+			api.EXPECT().ContainerRemove(mock.Anything, mockContainerID, dockerClient.ContainerRemoveOptions{RemoveVolumes: true}).
+				Return(dockerClient.ContainerRemoveResult{}, nil).Once()
+
+			err := (&Client{log: newTestLogger(t), api: api, RemoveVolumes: true}).
+				RemoveStoppedContainer(t.Context(), modelfixture.Container())
+			require.NoError(t, err)
+		})
+	})
+
 	t.Run("listing containers", func(t *testing.T) {
 		t.Parallel()
 
@@ -552,6 +596,7 @@ func TestClient(t *testing.T) {
 			t.Helper()
 
 			api := newDockerAPI(t)
+			expectImagesInUse(api)
 			expectContainerList(t, api, "running")
 			expectContainerFixtures(t, api, fixtureWatchtower, fixtureRunning)
 
@@ -609,6 +654,7 @@ func TestClient(t *testing.T) {
 				t.Parallel()
 
 				api := newDockerAPI(t)
+				expectImagesInUse(api)
 				expectContainerList(t, api, "running", "exited", "created")
 				expectContainerFixtures(t, api, fixtureStopped, fixtureWatchtower, fixtureRunning)
 
@@ -629,6 +675,7 @@ func TestClient(t *testing.T) {
 				t.Parallel()
 
 				api := newDockerAPI(t)
+				expectImagesInUse(api)
 				expectContainerList(t, api, "running", "restarting")
 				expectContainerFixtures(t, api, fixtureWatchtower, fixtureRunning, fixtureRestarting)
 
@@ -703,7 +750,7 @@ func TestClient(t *testing.T) {
 				// acted upon, so missing image metadata is worth a warning here
 				// even though getSourceContainer logs it at debug level.
 				api := newDockerAPI(t)
-				expectMissingImage(api, testContainerID)
+				expectMissingImage(api)
 
 				log, logOutput := logcapture.New(zerolog.WarnLevel)
 				c := &Client{log: log, api: api}
@@ -716,6 +763,22 @@ func TestClient(t *testing.T) {
 				assert.Contains(t, logged, "Failed to retrieve image info")
 				assert.Contains(t, logged, "test-container")
 				assert.Contains(t, logged, "test-image:latest")
+			})
+
+			t.Run("should use stored image info", func(t *testing.T) {
+				t.Parallel()
+
+				api := newDockerAPI(t)
+				expectMissingImage(api)
+
+				log, logOutput := logcapture.New(zerolog.WarnLevel)
+				c := &Client{log: log, api: api}
+				c.imagesInUse.add("test-image:latest", &dockerImage.InspectResponse{ID: "test-image:latest"})
+
+				got, err := c.GetContainer(t.Context(), container.ContainerID(testContainerID))
+				require.NoError(t, err)
+				assert.True(t, got.HasImageInfo())
+				assert.NotContains(t, logOutput.String(), "Failed to retrieve image info")
 			})
 		})
 
@@ -919,7 +982,7 @@ func TestClient(t *testing.T) {
 				got, err := c.GetContainer(t.Context(), "ex-cont-id")
 				require.NoError(t, err)
 
-				_, err = c.ExecuteCommand(t.Context(), got, "exec-cmd", 1, 0, 0)
+				_, err = c.ExecuteCommand(t.Context(), got, "exec-cmd", 1, "")
 				require.NoError(t, err)
 				assert.Contains(t, logOutput.String(), "container_id=ex-cont-id")
 			})
@@ -936,7 +999,7 @@ func TestClient(t *testing.T) {
 				got, err := c.GetContainer(t.Context(), "ex-cont-id")
 				require.NoError(t, err)
 
-				skipUpdate, err := c.ExecuteCommand(t.Context(), got, "exec-cmd", 1, 0, 0)
+				skipUpdate, err := c.ExecuteCommand(t.Context(), got, "exec-cmd", 1, "")
 				require.NoError(t, err)
 				assert.True(t, skipUpdate)
 				assert.Contains(t, logOutput.String(), "container_id=ex-cont-id")
@@ -947,9 +1010,9 @@ func TestClient(t *testing.T) {
 	t.Run("ExecuteCommand results", func(t *testing.T) {
 		t.Parallel()
 
-		// run gets the container and executes tc's command in it with the
-		// given user and group IDs.
-		run := func(t *testing.T, tc execCase, uid, gid int) (bool, error) {
+		// run gets the container and executes the case's command in it as the
+		// case's user.
+		run := func(t *testing.T, tc execCase) (bool, error) {
 			t.Helper()
 
 			api := newDockerAPI(t)
@@ -960,7 +1023,7 @@ func TestClient(t *testing.T) {
 			got, err := c.GetContainer(t.Context(), container.ContainerID(tc.containerID))
 			require.NoError(t, err)
 
-			return c.ExecuteCommand(t.Context(), got, tc.cmd, 1, uid, gid)
+			return c.ExecuteCommand(t.Context(), got, tc.cmd, 1, tc.user)
 		}
 
 		t.Run("command exits with code 0", func(t *testing.T) {
@@ -969,7 +1032,7 @@ func TestClient(t *testing.T) {
 			t.Run("should return false and nil error", func(t *testing.T) {
 				t.Parallel()
 
-				skipUpdate, err := run(t, execCase{containerID: "ex-cont-id", execID: "success-exec-id", cmd: "success-cmd"}, 0, 0)
+				skipUpdate, err := run(t, execCase{containerID: "ex-cont-id", execID: "success-exec-id", cmd: "success-cmd"})
 				require.NoError(t, err)
 				assert.False(t, skipUpdate)
 			})
@@ -989,7 +1052,7 @@ func TestClient(t *testing.T) {
 					cmd:         "failure-cmd",
 					output:      "\x1b]0;owned\a\x1b[31mfailed\x1b[0m\r\nsee \u202elog\r\n",
 					exitCode:    1,
-				}, 0, 0)
+				})
 				require.EqualError(t, err, "command execution failed with exit code 1: failed | see log")
 			})
 
@@ -1004,7 +1067,7 @@ func TestClient(t *testing.T) {
 					cmd:         "failure-cmd",
 					output:      "backup failed\n\nStarted new container: db (abc123)\n",
 					exitCode:    1,
-				}, 0, 0)
+				})
 				require.EqualError(t, err,
 					"command execution failed with exit code 1: backup failed | Started new container: db (abc123)")
 			})
@@ -1018,7 +1081,7 @@ func TestClient(t *testing.T) {
 					cmd:         "failure-cmd",
 					output:      "clone https://bot:ghp_abc@github.com/org/app.git failed\n",
 					exitCode:    1,
-				}, 0, 0)
+				})
 				require.EqualError(t, err,
 					"command execution failed with exit code 1: clone https://xxxxx:xxxxx@github.com/org/app.git failed")
 			})
@@ -1035,7 +1098,7 @@ func TestClient(t *testing.T) {
 						cmd:         "failure-cmd",
 						output:      output,
 						exitCode:    1,
-					}, 0, 0)
+					})
 					require.EqualError(t, err, "command execution failed with exit code 1")
 				}
 			})
@@ -1043,7 +1106,7 @@ func TestClient(t *testing.T) {
 			t.Run("should report the command failure rather than an inspect failure", func(t *testing.T) {
 				t.Parallel()
 
-				_, err := run(t, execCase{containerID: "ex-cont-id", execID: "failure-exec-id", cmd: "failure-cmd", exitCode: 1}, 0, 0)
+				_, err := run(t, execCase{containerID: "ex-cont-id", execID: "failure-exec-id", cmd: "failure-cmd", exitCode: 1})
 				require.ErrorIs(t, err, errCommandFailed)
 				require.NotErrorIs(t, err, errInspectExecFailed)
 				assert.True(t, strings.HasPrefix(err.Error(), "command execution failed with exit code 1"), err.Error())
@@ -1061,7 +1124,7 @@ func TestClient(t *testing.T) {
 					execID:      "inspect-fail-exec-id",
 					cmd:         "inspect-fail-cmd",
 					inspectErr:  daemonError("no such exec instance"),
-				}, 0, 0)
+				})
 				require.ErrorIs(t, err, errInspectExecFailed)
 				assert.Equal(t, 1, strings.Count(err.Error(), "failed to inspect exec instance"), err.Error())
 			})
@@ -1077,7 +1140,7 @@ func TestClient(t *testing.T) {
 					containerID: "ex-cont-id",
 					cmd:         "create-fail-cmd",
 					createErr:   daemonError("exec create failed"),
-				}, 0, 0)
+				})
 				require.ErrorContains(t, err, "failed to create exec")
 			})
 		})
@@ -1095,15 +1158,15 @@ func TestClient(t *testing.T) {
 					execID:      "start-fail-exec-id",
 					cmd:         "start-fail-cmd",
 					attachErr:   daemonError("exec start failed"),
-				}, 0, 0)
+				})
 				require.ErrorContains(t, err, "failed to start exec")
 			})
 		})
 
-		t.Run("uid and gid parameters are provided", func(t *testing.T) {
+		t.Run("a user is provided", func(t *testing.T) {
 			t.Parallel()
 
-			t.Run("should pass UID:GID to User field in ExecOptions", func(t *testing.T) {
+			t.Run("should pass the user to the exec", func(t *testing.T) {
 				t.Parallel()
 
 				skipUpdate, err := run(t, execCase{
@@ -1111,7 +1174,7 @@ func TestClient(t *testing.T) {
 					execID:      "uid-gid-exec-id",
 					cmd:         "uid-gid-cmd",
 					user:        "1000:1000",
-				}, 1000, 1000)
+				})
 				require.NoError(t, err)
 				assert.False(t, skipUpdate)
 			})
@@ -1202,6 +1265,7 @@ func TestClient(t *testing.T) {
 			t.Parallel()
 
 			api := newDockerAPI(t)
+			expectImagesInUse(api)
 			api.EXPECT().ContainerList(mock.Anything, mock.Anything).
 				Return(dockerClient.ContainerListResult{}, notFoundError("page not found")).Once()
 
@@ -1318,6 +1382,7 @@ func TestClient(t *testing.T) {
 				}
 
 				api := newDockerAPI(t)
+				expectImagesInUse(api)
 				api.EXPECT().ContainerList(mock.Anything, mock.Anything).
 					Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
 						{ID: valid1ID, Names: []string{"/valid-container-1"}},
@@ -1733,6 +1798,7 @@ func TestListContainers_RestartingFilterFollowsRuntime(t *testing.T) {
 				t.Parallel()
 
 				api := newDockerAPI(t)
+				expectImagesInUse(api)
 				api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{Filters: statusFilters(tt.statuses...)}).
 					Return(dockerClient.ContainerListResult{}, nil).Once()
 
@@ -1798,151 +1864,107 @@ func TestIsPodmanRuntime_NoFilesystem(t *testing.T) {
 	assert.NotPanics(t, func() { c.isPodmanRuntime(t.Context()) })
 }
 
-// TestStartContainer_StartsCreatedContainer verifies that StartContainer starts
-// the container it created, by the ID the create returned, and returns that ID.
-func TestStartContainer_StartsCreatedContainer(t *testing.T) {
-	t.Parallel()
-
-	const createdID = "created-container-id"
-
-	source := modelfixture.Container(
-		containerfixture.WithNetworkMode("bridge"),
-		containerfixture.WithContainerState(dockerContainer.State{Running: true, Status: "running"}),
-	)
-
-	api := newDockerAPI(t)
-	api.EXPECT().ContainerCreate(mock.Anything, mock.Anything).
-		Return(dockerClient.ContainerCreateResult{ID: createdID}, nil).Once()
-	api.EXPECT().ContainerRename(mock.Anything, createdID, dockerClient.ContainerRenameOptions{NewName: source.Name()}).
-		Return(dockerClient.ContainerRenameResult{}, nil).Once()
-	api.EXPECT().ContainerStart(mock.Anything, createdID, dockerClient.ContainerStartOptions{}).
-		Return(dockerClient.ContainerStartResult{}, nil).Once()
-
-	newID, err := (&Client{log: newTestLogger(t), api: api}).StartContainer(t.Context(), source)
-	require.NoError(t, err)
-	assert.Equal(t, container.ContainerID(createdID), newID)
-}
-
 // TestListLabeledContainers verifies that a labeled listing asks Docker for
-// the containers whose label is "true" in every state except removing and
-// dead. A stopped or never-started container is listed even when stopped
-// containers are otherwise left out. Podman rejects the restarting status, so
-// a Podman listing leaves it out.
+// the containers whose label value is "true" in every state and inspects
+// them, apart from containers the daemon is removing or left dead.
+//
+// The first summary is how Podman lists a container it is stopping. The
+// strict mock fails on a runtime query and on an inspect of a container in a
+// removal state.
 func TestListLabeledContainers(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name string
-		// podman is the detected runtime.
-		podman bool
-		// statuses are the states the listing asks for.
-		statuses map[string]bool
-	}{
-		{
-			name:     "Docker",
-			statuses: map[string]bool{"created": true, "running": true, "paused": true, "exited": true, "restarting": true},
+	api := newDockerAPI(t)
+	api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{
+		All: true,
+		Filters: dockerClient.Filters{
+			"label": {"com.centurylinklabs.watchtower.ephemeral-orchestrator=true": true},
 		},
-		{
-			name:     "Podman",
-			podman:   true,
-			statuses: map[string]bool{"created": true, "running": true, "paused": true, "exited": true},
-		},
-	}
+	}).Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+		{ID: string(fixtureRunning.id), State: dockerContainer.StateRunning, Status: "Stopping"},
+		{ID: string(fixtureStopped.id), State: dockerContainer.StateExited},
+		{ID: "removing", State: dockerContainer.StateRemoving},
+		{ID: "dead", State: dockerContainer.StateDead},
+	}}, nil).Once()
+	expectContainerFixtures(t, api, fixtureRunning, fixtureStopped)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+	client := &Client{log: newTestLogger(t), api: api}
 
-			api := newDockerAPI(t)
-			api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{
-				All: true,
-				Filters: dockerClient.Filters{
-					"label":  {"com.centurylinklabs.watchtower.ephemeral-orchestrator=true": true},
-					"status": tt.statuses,
-				},
-			}).Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
-				{ID: string(fixtureStopped.id)},
-			}}, nil).Once()
-			expectContainerFixtures(t, api, fixtureStopped)
-
-			client := &Client{log: newTestLogger(t), api: api, runtimeDetected: true, podmanRuntime: tt.podman}
-
-			labeled, err := client.ListLabeledContainers(t.Context(), "com.centurylinklabs.watchtower.ephemeral-orchestrator")
-			require.NoError(t, err)
-			require.Len(t, labeled, 1)
-			assert.Equal(t, fixtureStopped.id, labeled[0].ID())
-		})
-	}
+	labeled, err := client.ListLabeledContainers(t.Context(), "com.centurylinklabs.watchtower.ephemeral-orchestrator")
+	require.NoError(t, err)
+	require.Len(t, labeled, 2)
+	assert.Equal(t, fixtureRunning.id, labeled[0].ID())
+	assert.Equal(t, fixtureStopped.id, labeled[1].ID())
 }
 
-// TestListNetworkDependents verifies that the containers that join another
-// container's network namespace are listed in every state the update's own
-// listing leaves out. Paused containers are always listed, stopped ones
-// without the include-stopped configuration option, and restarting ones
-// without the include-restarting configuration option. The list is read
-// without a status filter, since Podman rejects one for the restarting state
-// and Watchtower may not know it manages Podman. Dependents are matched by
-// the listed network mode or by inspect where the list leaves the network
-// mode out, as Podman before version 6 does.
-func TestListNetworkDependents(t *testing.T) {
+// TestListDependents verifies which containers the listing returns as
+// dependents: those that join another container's network namespace and
+// those with a legacy link to another container.
+func TestListDependents(t *testing.T) {
 	t.Parallel()
 
-	supplier := modelfixture.Container(
-		containerfixture.WithName(fixtureNetSupplierContainerName),
-		containerfixture.WithID(string(fixtureNetSupplier.id)),
-	)
 	joinsSupplier := "container:" + string(fixtureNetSupplier.id)
 
-	// The strict mock fails on an inspect of the container in a listed state.
-	t.Run("lists the states the update leaves out", func(t *testing.T) {
+	// Podman lists a container it is stopping as running, so the dependent is
+	// returned in any state outside a removal. The strict mock fails on an
+	// inspect of the container the caller listed.
+	t.Run("leaves out the caller's containers", func(t *testing.T) {
 		t.Parallel()
 
-		tests := []struct {
-			name    string
-			options ClientOptions
-			// kept is a state the update leaves out, and listed one it
-			// lists.
-			kept, listed dockerContainer.ContainerState
-		}{
-			{name: "restarting", kept: dockerContainer.StateRestarting, listed: dockerContainer.StateRunning},
-			{name: "stopped", kept: dockerContainer.StateExited, listed: dockerContainer.StateRunning},
-			{name: "created", kept: dockerContainer.StateCreated, listed: dockerContainer.StateRunning},
-			{
-				name:    "paused with include-stopped and include-restarting",
-				options: ClientOptions{IncludeStopped: true, IncludeRestarting: true},
-				kept:    dockerContainer.StatePaused,
-				listed:  dockerContainer.StateExited,
-			},
-			{
-				name:    "paused with include-restarting",
-				options: ClientOptions{IncludeRestarting: true},
-				kept:    dockerContainer.StatePaused,
-				listed:  dockerContainer.StateRestarting,
-			},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
+		for _, state := range []dockerContainer.ContainerState{
+			dockerContainer.StateRunning,
+			dockerContainer.StatePaused,
+			dockerContainer.StateRestarting,
+			dockerContainer.StateCreated,
+			dockerContainer.StateExited,
+		} {
+			t.Run(string(state), func(t *testing.T) {
 				t.Parallel()
+
+				supplier := modelfixture.Container(
+					containerfixture.WithName(fixtureNetSupplierContainerName),
+					containerfixture.WithID(string(fixtureNetSupplier.id)),
+				)
+				listed := []*container.Container{modelfixture.Container(containerfixture.WithID(string(fixtureStopped.id)))}
 
 				api := newDockerAPI(t)
 				api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{All: true}).
 					Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
-						networkSummary(fixtureNetConsumer.id, joinsSupplier, tt.kept),
-						networkSummary(fixtureStopped.id, joinsSupplier, tt.listed),
-						networkSummary("bridged-id", "default", tt.kept),
+						networkSummary(fixtureNetConsumer.id, joinsSupplier, state),
+						networkSummary(fixtureStopped.id, joinsSupplier, dockerContainer.StateRunning),
+						networkSummary("bridged-id", "default", state),
 					}}, nil).Once()
 				expectContainerFixtures(t, api, fixtureNetConsumer)
 
-				client := &Client{ClientOptions: tt.options, log: newTestLogger(t), api: api}
+				client := &Client{log: newTestLogger(t), api: api}
 
-				got, err := client.ListNetworkDependents(t.Context())
+				got, err := client.ListDependents(t.Context(), listed)
 				require.NoError(t, err)
 				require.Len(t, got, 1)
 				assert.Equal(t, fixtureNetConsumer.id, got[0].ID())
 				assert.True(t, got[0].JoinsNetworkOf(supplier))
 			})
 		}
+	})
+
+	// The strict mock fails on any inspect.
+	t.Run("leaves out containers being removed", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{All: true}).
+			Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+				networkSummary(fixtureNetConsumer.id, joinsSupplier, dockerContainer.StateRemoving),
+				networkSummary(fixtureStopped.id, joinsSupplier, dockerContainer.StateDead),
+				networkSummary("removing-id", "", dockerContainer.StateRemoving),
+				networkSummary("dead-id", "", dockerContainer.StateDead),
+			}}, nil).Once()
+
+		client := &Client{log: newTestLogger(t), api: api}
+
+		got, err := client.ListDependents(t.Context(), nil)
+		require.NoError(t, err)
+		assert.Empty(t, got)
 	})
 
 	// Only the dependent gets the full inspect of its image. The strict mock
@@ -1962,10 +1984,49 @@ func TestListNetworkDependents(t *testing.T) {
 
 		client := &Client{log: newTestLogger(t), api: api}
 
-		got, err := client.ListNetworkDependents(t.Context())
+		got, err := client.ListDependents(t.Context(), nil)
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		assert.Equal(t, fixtureNetConsumer.id, got[0].ID())
+	})
+
+	// Docker names a link's target /PARENT/ALIAS for each container that
+	// links to it. A deeper name repeats a link the target also lists under
+	// the parent's own name, and the listing doesn't read a parent from it.
+	// The strict mock fails on an inspect of any container but the
+	// dependent.
+	t.Run("finds a legacy-link dependent through its target's names", func(t *testing.T) {
+		t.Parallel()
+
+		target := networkSummary("db-id", "default", dockerContainer.StateRunning)
+		target.Names = []string{"/db", "/reader/database", "/web/frontend/db"}
+
+		dependent := networkSummary("reader-id", "default", dockerContainer.StateExited)
+		dependent.Names = []string{"/reader"}
+
+		web := networkSummary("web-id", "default", dockerContainer.StateExited)
+		web.Names = []string{"/web"}
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{All: true}).
+			Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{target, dependent, web}}, nil).Once()
+		expectInspect(api, "reader-id", dockerContainer.InspectResponse{
+			ID:         "reader-id",
+			Name:       "/reader",
+			State:      &dockerContainer.State{Status: dockerContainer.StateExited},
+			HostConfig: &dockerContainer.HostConfig{NetworkMode: "default", Links: []string{"/db:/reader/database"}},
+		}, nil)
+		api.EXPECT().ImageInspect(mock.Anything, "").
+			Return(dockerClient.ImageInspectResult{}, notFoundError("no such image")).Once()
+
+		client := &Client{log: newTestLogger(t), api: api}
+
+		got, err := client.ListDependents(t.Context(), []*container.Container{
+			modelfixture.Container(containerfixture.WithID("db-id")),
+		})
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, container.ContainerID("reader-id"), got[0].ID())
 	})
 
 	t.Run("failed listing", func(t *testing.T) {
@@ -1977,7 +2038,7 @@ func TestListNetworkDependents(t *testing.T) {
 
 		client := &Client{log: newTestLogger(t), api: api}
 
-		_, err := client.ListNetworkDependents(t.Context())
+		_, err := client.ListDependents(t.Context(), nil)
 		require.ErrorIs(t, err, errListContainersFailed)
 	})
 
@@ -2001,7 +2062,7 @@ func TestListNetworkDependents(t *testing.T) {
 
 		client := &Client{log: newTestLogger(t), api: api}
 
-		_, err := client.ListNetworkDependents(t.Context())
+		_, err := client.ListDependents(t.Context(), nil)
 		require.ErrorIs(t, err, errListContainersFailed)
 		require.ErrorIs(t, err, inspectErr)
 	})
@@ -2024,35 +2085,69 @@ func networkSummary(id container.ContainerID, mode string, state dockerContainer
 	return summary
 }
 
-// TestCreateFailureNamedOnce verifies that a failed create, through
-// CreateContainer or StartContainer, returns the recreation's error without a
-// second prefix and is logged once, by the recreation.
+// TestCreateFailureNamedOnce verifies that a failed create returns the
+// recreation's error without a second prefix and that the recreation alone
+// logs it.
 func TestCreateFailureNamedOnce(t *testing.T) {
 	t.Parallel()
 
+	api := newDockerAPI(t)
+	api.EXPECT().ContainerCreate(mock.Anything, mock.Anything).
+		Return(dockerClient.ContainerCreateResult{}, daemonError("create failed")).Once()
+
+	log, logOutput := logcapture.New(zerolog.DebugLevel)
+	source := modelfixture.Container(containerfixture.WithNetworkMode("bridge"))
+
+	newID, err := (&Client{log: log, api: api}).CreateContainer(t.Context(), source, source.Name())
+	require.EqualError(t, err, "failed to create container: Error response from daemon: create failed")
+	assert.Empty(t, newID)
+	assert.Equal(t, 1, strings.Count(logOutput.String(), "create failed"), "one log line carries the failure")
+}
+
+// TestCreateContainer_storesImageInfo verifies that the client stores the image
+// info of a created container's image before the next listing, since a rebuild
+// on the containerd image store can delete the image first. A failed inspect
+// leaves the creation successful without stored image info.
+func TestCreateContainer_storesImageInfo(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
-		name   string
-		create func(c *Client, ctx context.Context, source *container.Container) (container.ContainerID, error)
+		name       string
+		inspectErr error
+		wantStored bool
 	}{
-		{name: "CreateContainer", create: (*Client).CreateContainer},
-		{name: "StartContainer", create: (*Client).StartContainer},
+		{name: "the image info is stored", wantStored: true},
+		{name: "a failed inspect stores no image info", inspectErr: daemonError("image inspect failed")},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
+			imageID := "sha256:" + containerfixture.RandomID()
+
 			api := newDockerAPI(t)
 			api.EXPECT().ContainerCreate(mock.Anything, mock.Anything).
-				Return(dockerClient.ContainerCreateResult{}, daemonError("create failed")).Once()
+				Return(dockerClient.ContainerCreateResult{ID: testTargetID}, nil).Once()
+			api.EXPECT().ContainerInspect(mock.Anything, testTargetID, dockerClient.ContainerInspectOptions{}).
+				Return(dockerClient.ContainerInspectResult{Container: dockerContainer.InspectResponse{ID: testTargetID, Image: imageID}}, nil).Once()
 
-			log, logOutput := logcapture.New(zerolog.DebugLevel)
+			result := dockerClient.ImageInspectResult{}
+			if tt.inspectErr == nil {
+				result = inspected(imageID)
+			}
+
+			api.EXPECT().ImageInspect(mock.Anything, imageID).Return(result, tt.inspectErr).Once()
+
+			client := &Client{log: newTestLogger(t), api: api}
 			source := modelfixture.Container(containerfixture.WithNetworkMode("bridge"))
 
-			newID, err := tt.create(&Client{log: log, api: api}, t.Context(), source)
-			require.EqualError(t, err, "failed to create container: Error response from daemon: create failed")
-			assert.Empty(t, newID)
-			assert.Equal(t, 1, strings.Count(logOutput.String(), "create failed"), "one log line carries the failure")
+			newID, err := client.CreateContainer(t.Context(), source, source.Name())
+			require.NoError(t, err)
+			assert.Equal(t, container.ContainerID(testTargetID), newID)
+
+			_, stored := client.imagesInUse.lookup(imageID)
+			assert.Equal(t, tt.wantStored, stored)
 		})
 	}
 }
@@ -2086,11 +2181,9 @@ func TestClientIsContainerStale_NamesEngine(t *testing.T) {
 				Return(nil, daemonError("pull refused")).Once()
 
 			client := &Client{
-				log:         newTestLogger(t),
-				api:         api,
-				Fs:          fstest.MapFS{tt.marker: {}},
-				Registry:    registryConfig.Registry{TLSSkip: true},
-				RateLimiter: ratelimit.New(),
+				log: newTestLogger(t),
+				api: api,
+				Fs:  fstest.MapFS{tt.marker: {}},
 			}
 
 			c := modelfixture.Container(
@@ -2098,7 +2191,9 @@ func TestClientIsContainerStale_NamesEngine(t *testing.T) {
 				containerfixture.WithRepoDigests([]string{image + "@sha256:" + containerfixture.RandomID()}),
 			)
 
-			_, _, _, err := client.IsContainerStale(t.Context(), c, updateConfig.Policy{})
+			session := auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+
+			_, _, _, err := client.IsContainerStale(t.Context(), c, updateConfig.Policy{}, session)
 			require.EqualError(t, err, tt.engine+" could not pull "+image+": Error response from daemon: pull refused")
 		})
 	}
@@ -2120,7 +2215,7 @@ func TestClientWrappers(t *testing.T) {
 		api.EXPECT().ImageInspect(mock.Anything, "test-image:latest").Return(inspected(newImageID), nil).Once()
 
 		stale, latestID, _, err := (&Client{log: newTestLogger(t), api: api}).IsContainerStale(
-			t.Context(), runningImage(currentImageID), updateConfig.Policy{NoPull: true},
+			t.Context(), runningImage(currentImageID), updateConfig.Policy{NoPull: true}, auth.NewSession(registryConfig.Registry{}, ratelimit.New()),
 		)
 		require.NoError(t, err)
 		assert.True(t, stale)
@@ -2137,7 +2232,7 @@ func TestClientWrappers(t *testing.T) {
 			Return(dockerClient.ImageInspectResult{}, daemonError("inspect failed")).Once()
 
 		_, _, _, err := (&Client{log: newTestLogger(t), api: api}).IsContainerStale(
-			t.Context(), runningImage("sha256:"+containerfixture.RandomID()), updateConfig.Policy{NoPull: true},
+			t.Context(), runningImage("sha256:"+containerfixture.RandomID()), updateConfig.Policy{NoPull: true}, auth.NewSession(registryConfig.Registry{}, ratelimit.New()),
 		)
 		require.EqualError(t, err, "failed to inspect image: test-image:latest: Error response from daemon: inspect failed")
 	})
@@ -2151,7 +2246,7 @@ func TestClientWrappers(t *testing.T) {
 		api.EXPECT().ImageInspect(mock.Anything, "test-image:latest").Return(inspected(currentImageID), nil).Once()
 
 		available, latestID, _, err := (&Client{log: newTestLogger(t), api: api}).CheckContainerUpdate(
-			t.Context(), runningImage(currentImageID), updateConfig.Policy{NoPull: true},
+			t.Context(), runningImage(currentImageID), updateConfig.Policy{NoPull: true}, auth.NewSession(registryConfig.Registry{}, ratelimit.New()),
 		)
 		require.NoError(t, err)
 		assert.False(t, available)
@@ -2166,7 +2261,7 @@ func TestClientWrappers(t *testing.T) {
 			Return(dockerClient.ImageInspectResult{}, daemonError("inspect failed")).Once()
 
 		_, _, _, err := (&Client{log: newTestLogger(t), api: api}).CheckContainerUpdate(
-			t.Context(), runningImage("sha256:"+containerfixture.RandomID()), updateConfig.Policy{NoPull: true},
+			t.Context(), runningImage("sha256:"+containerfixture.RandomID()), updateConfig.Policy{NoPull: true}, auth.NewSession(registryConfig.Registry{}, ratelimit.New()),
 		)
 		require.Error(t, err)
 	})
@@ -2230,7 +2325,7 @@ func TestClientWrappers(t *testing.T) {
 		api.EXPECT().ContainerRename(mock.Anything, mockContainerID, dockerClient.ContainerRenameOptions{NewName: "new-name"}).
 			Return(dockerClient.ContainerRenameResult{}, nil).Once()
 
-		require.NoError(t, (&Client{log: log, api: api}).RenameContainer(t.Context(), modelfixture.Container(), "new-name"))
+		require.NoError(t, (&Client{log: log, api: api}).RenameContainer(t.Context(), modelfixture.Container().ID(), "new-name"))
 		assert.Contains(t, logOutput.String(), "Renamed container successfully")
 	})
 
@@ -2242,7 +2337,7 @@ func TestClientWrappers(t *testing.T) {
 		api.EXPECT().ContainerRename(mock.Anything, mockContainerID, dockerClient.ContainerRenameOptions{NewName: "new-name"}).
 			Return(dockerClient.ContainerRenameResult{}, daemonError("rename failed")).Once()
 
-		err := (&Client{log: log, api: api}).RenameContainer(t.Context(), modelfixture.Container(), "new-name")
+		err := (&Client{log: log, api: api}).RenameContainer(t.Context(), modelfixture.Container().ID(), "new-name")
 		require.EqualError(t, err, "failed to rename container: Error response from daemon: rename failed")
 		assert.Equal(t, 1, strings.Count(logOutput.String(), "Failed to rename container"), "one log line carries the failure")
 	})
@@ -2290,20 +2385,28 @@ func TestClientWrappers(t *testing.T) {
 		require.ErrorContains(t, err, "failed to inspect container")
 	})
 
-	t.Run("CreateEphemeralOrchestrator creates and starts the orchestrator", func(t *testing.T) {
+	t.Run("CreateEphemeralOrchestrator creates and starts the orchestrator with the client's settings", func(t *testing.T) {
 		t.Parallel()
 
 		api := newDockerAPI(t)
 		api.EXPECT().ContainerCreate(mock.Anything, mock.MatchedBy(func(options dockerClient.ContainerCreateOptions) bool {
-			return options.Config != nil && options.Config.Image == "watchtower:v2"
+			return options.Config != nil && options.Config.Image == "watchtower:v2" &&
+				slices.Contains(options.Config.Env, "WATCHTOWER_REMOVE_VOLUMES=true") &&
+				slices.Contains(options.Config.Env, "WATCHTOWER_LOG_LEVEL=debug") &&
+				slices.Contains(options.Config.Env, "DOCKER_HOST=tcp://socket-proxy:2375")
 		})).Return(dockerClient.ContainerCreateResult{ID: "orchestrator-id"}, nil).Once()
 		api.EXPECT().ContainerStart(mock.Anything, "orchestrator-id", dockerClient.ContainerStartOptions{}).
 			Return(dockerClient.ContainerStartResult{}, nil).Once()
 
 		source := modelfixture.Container(containerfixture.WithID("source123"), containerfixture.WithName("watchtower-source"), containerfixture.WithImageName("watchtower:latest"))
 
-		id, err := (&Client{log: newTestLogger(t), api: api}).
-			CreateEphemeralOrchestrator(t.Context(), source, "watchtower:v2", "chain1", false)
+		client := &Client{
+			log: newTestLogger(t), api: api,
+			Docker:          dockerConfig.Docker{Host: "tcp://socket-proxy:2375"},
+			OrchestratorEnv: []string{"WATCHTOWER_REMOVE_VOLUMES=true", "WATCHTOWER_LOG_LEVEL=debug"},
+		}
+
+		id, err := client.CreateEphemeralOrchestrator(t.Context(), source, "watchtower:v2", "chain1", false)
 		require.NoError(t, err)
 		assert.Equal(t, container.ContainerID("orchestrator-id"), id)
 	})
@@ -2389,6 +2492,11 @@ func TestClientThroughDockerSDK(t *testing.T) {
 			httpstub.CombineHandlers(
 				httpstub.VerifyRequest(t, http.MethodGet, httpstub.Path("/v1.47/images/"+string(fixtureRunning.image.id)+"/json")),
 				respondWithFixture(t, "image_running.json"),
+			),
+			httpstub.CombineHandlers(
+				httpstub.VerifyRequest(t, http.MethodGet, httpstub.Path("/v1.47/containers/json")),
+				httpstub.VerifyQuery(t, "all=1"),
+				respondWithFixture(t, "containers.json"),
 			),
 		)
 
@@ -2496,6 +2604,18 @@ func (d *startingDaemon) RoundTrip(req *http.Request) (*http.Response, error) {
 		Body:       http.NoBody,
 		Request:    req,
 	}, nil
+}
+
+// Write discards every line and blocks on the daemon-wait notice until the
+// release channel closes. Watchtower logs the notice once, which keeps the
+// started channel from closing twice.
+func (w *heldNoticeWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("Docker daemon is not answering yet")) {
+		close(w.started)
+		<-w.release
+	}
+
+	return len(p), nil
 }
 
 // newStartingDaemonClient returns a Docker client that sends its requests to
@@ -2712,6 +2832,45 @@ func TestNegotiateDockerAPI_WaitsForDaemon(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "1.45", result.APIVersion)
 		assert.Equal(t, "1.45", cli.ClientVersion())
+	})
+}
+
+// TestPingUntilServing_NoticeFinishesFirst verifies that the wait doesn't
+// return while a daemon-wait notice that already started is still writing.
+// The fake daemon replies a millisecond after the notice is due, while the
+// test blocks the notice's write.
+func TestPingUntilServing_NoticeFinishesFirst(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		daemon := &startingDaemon{ready: time.Now().Add(daemonWaitNotice + time.Millisecond)}
+		writer := &heldNoticeWriter{started: make(chan struct{}), release: make(chan struct{})}
+		log := zerolog.New(writer)
+		cli := newStartingDaemonClient(t, daemon)
+
+		returned := make(chan struct{})
+
+		go func() {
+			defer close(returned)
+
+			_, err := pingUntilServing(t.Context(), &log, cli)
+			assert.NoError(t, err)
+		}()
+
+		<-writer.started
+
+		// The daemon answers during this sleep, before the test lets the
+		// notice finish.
+		time.Sleep(time.Second)
+
+		select {
+		case <-returned:
+			t.Fatal("the wait returned while the notice was still being written")
+		default:
+		}
+
+		close(writer.release)
+		<-returned
 	})
 }
 
@@ -2962,4 +3121,521 @@ func TestGetCurrentWatchtowerContainer_Retries(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestClient_StopAndRemoveContainer_keptVolumes verifies which removals also
+// remove the volumes that recreations of a container mounted by name. The
+// remove-volumes configuration option removes them once Docker has removed
+// the container, unless the container's replacement mounts them again. A
+// volume that another container uses, or that is already gone, does not fail
+// the removal.
+func TestClient_StopAndRemoveContainer_keptVolumes(t *testing.T) {
+	t.Parallel()
+
+	// keptVolumes are the updates for a stopped container that mounts three
+	// kept volumes its label records.
+	keptVolumes := []containerfixture.Update{
+		containerfixture.WithContainerState(dockerContainer.State{Running: false}),
+		containerfixture.WithLabels(map[string]string{labels.KeptVolumes: `[
+				{"destination": "/data", "volume": "anonymous-data", "form": "volume"},
+				{"destination": "/cache", "volume": "anonymous-cache", "form": "bind"},
+				{"destination": "/state", "volume": "anonymous-state", "form": "mount"}]`}),
+		containerfixture.WithBinds([]string{"anonymous-data:/data:nocopy", "anonymous-cache:/cache:nocopy"}),
+		containerfixture.WithMounts([]dockerMount.Mount{
+			{Type: dockerMount.TypeVolume, Source: "anonymous-state", Target: "/state"},
+		}),
+		containerfixture.WithInspectMounts([]dockerContainer.MountPoint{
+			{Type: dockerMount.TypeVolume, Name: "anonymous-data", Destination: "/data"},
+			{Type: dockerMount.TypeVolume, Name: "anonymous-cache", Destination: "/cache"},
+			{Type: dockerMount.TypeVolume, Name: "anonymous-state", Destination: "/state"},
+		}),
+	}
+
+	// recorded returns a container built from the kept-volume updates,
+	// followed by updates.
+	recorded := func(updates ...containerfixture.Update) *container.Container {
+		return modelfixture.Container(append(slices.Clone(keptVolumes), updates...)...)
+	}
+
+	// runningAutoRemove are the updates for a running container that Docker
+	// removes when it stops.
+	runningAutoRemove := []containerfixture.Update{
+		containerfixture.WithContainerState(dockerContainer.State{Running: true}),
+		containerfixture.WithAutoRemove(true),
+	}
+
+	// inUse is the error Docker returns for a volume a container still uses.
+	inUse := fmt.Errorf("Error response from daemon: remove anonymous-data: volume is in use: %w", cerrdefs.ErrConflict)
+
+	// expectVolumeRemove expects the removal of one kept volume.
+	expectVolumeRemove := func(api *mockContainer.MockAPIClient, name string, err error) {
+		api.EXPECT().VolumeRemove(mock.Anything, name, dockerClient.VolumeRemoveOptions{Force: false}).
+			Return(dockerClient.VolumeRemoveResult{}, err).Once()
+	}
+
+	t.Run("removes each kept volume after the container", func(t *testing.T) {
+		t.Parallel()
+
+		log, logOutput := logcapture.New(zerolog.DebugLevel)
+		api := newDockerAPI(t)
+		expectRemove(api, true, nil)
+		expectVolumeRemove(api, "anonymous-data", nil)
+		expectVolumeRemove(api, "anonymous-cache", daemonError("remove anonymous-cache: volume is in use"))
+		expectVolumeRemove(api, "anonymous-state", notFoundError("get anonymous-state: no such volume"))
+
+		client := &Client{log: log, api: api, RemoveVolumes: true}
+
+		err := client.StopAndRemoveContainer(t.Context(), recorded(), time.Second)
+		require.NoError(t, err)
+		assert.Contains(t, logOutput.String(), "Removed kept volume")
+		assert.Contains(t, logOutput.String(), "Failed to remove kept volume")
+		assert.Contains(t, logOutput.String(), "Kept volume already removed")
+	})
+
+	t.Run("leaves them when the image's labels are unknown", func(t *testing.T) {
+		t.Parallel()
+
+		log, logOutput := logcapture.New(zerolog.DebugLevel)
+		api := newDockerAPI(t)
+		expectRemove(api, true, nil)
+
+		client := &Client{log: log, api: api, RemoveVolumes: true}
+
+		err := client.StopAndRemoveContainer(t.Context(), modelfixture.ContainerWithoutImageInfo(keptVolumes...), time.Second)
+		require.NoError(t, err)
+		assert.Contains(t, logOutput.String(), "Leaving kept volumes, since the image's labels are unknown")
+	})
+
+	t.Run("keeps them without remove-volumes", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		expectRemove(api, false, nil)
+
+		err := (&Client{log: newTestLogger(t), api: api}).StopAndRemoveContainer(t.Context(), recorded(), time.Second)
+		require.NoError(t, err)
+	})
+
+	t.Run("keeps them when the container is not removed", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		expectRemove(api, true, daemonError("server error"))
+		expectInspect(api, mockContainerID, inspectedIn(dockerContainer.StateExited), nil)
+
+		client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: true}
+
+		err := client.StopAndRemoveContainer(t.Context(), recorded(), time.Second)
+		require.ErrorContains(t, err, "failed to remove container")
+	})
+
+	t.Run("removes them once Docker has removed a running AutoRemove container", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		expectWait(api, &removedWait, nil)
+		expectStop(api, mockContainerID, 1, nil)
+		expectVolumeRemove(api, "anonymous-data", nil)
+		expectVolumeRemove(api, "anonymous-cache", nil)
+		expectVolumeRemove(api, "anonymous-state", nil)
+
+		client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: true}
+
+		err := client.StopAndRemoveContainer(t.Context(), recorded(runningAutoRemove...), time.Second)
+		require.NoError(t, err)
+	})
+
+	t.Run("removes them after removing a running AutoRemove container Docker failed to remove", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		expectWait(api, &failedRemovalWait, nil)
+		expectStop(api, mockContainerID, 1, nil)
+		expectRemove(api, true, nil)
+		expectVolumeRemove(api, "anonymous-data", nil)
+		expectVolumeRemove(api, "anonymous-cache", nil)
+		expectVolumeRemove(api, "anonymous-state", nil)
+
+		client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: true}
+
+		err := client.StopAndRemoveContainer(t.Context(), recorded(runningAutoRemove...), time.Second)
+		require.NoError(t, err)
+	})
+
+	// Docker stops reporting a removed container before it releases the
+	// container's volumes, so a volume of a running AutoRemove container that
+	// is still in use is tried again, up to three times, 1 second apart.
+	t.Run("retries a volume still in use after a running AutoRemove container", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			api := newDockerAPI(t)
+			expectWait(api, &failedRemovalWait, nil)
+			expectStop(api, mockContainerID, 1, nil)
+			expectRemove(api, true, notFoundError("No such container: "+mockContainerID))
+			expectVolumeRemove(api, "anonymous-data", inUse)
+			expectVolumeRemove(api, "anonymous-data", nil)
+			expectVolumeRemove(api, "anonymous-cache", nil)
+			expectVolumeRemove(api, "anonymous-state", inUse)
+			expectVolumeRemove(api, "anonymous-state", inUse)
+			expectVolumeRemove(api, "anonymous-state", inUse)
+
+			client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: true}
+			start := time.Now()
+
+			err := client.StopAndRemoveContainer(t.Context(), recorded(runningAutoRemove...), time.Second)
+			require.NoError(t, err)
+			assert.Equal(t, 3*time.Second, time.Since(start), "one retry for one volume and two for the other")
+		})
+	})
+
+	t.Run("does not retry a volume in use after another container", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		expectRemove(api, true, nil)
+		expectVolumeRemove(api, "anonymous-data", inUse)
+		expectVolumeRemove(api, "anonymous-cache", nil)
+		expectVolumeRemove(api, "anonymous-state", nil)
+
+		client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: true}
+
+		err := client.StopAndRemoveContainer(t.Context(), recorded(), time.Second)
+		require.NoError(t, err)
+	})
+
+	t.Run("leaves them to the replacement of a container recreated for another", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		expectRemove(api, false, nil)
+
+		linked := recorded()
+		linked.SetLinkedToRestarting(true)
+
+		client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: true}
+
+		err := client.StopAndRemoveContainer(t.Context(), linked, time.Second)
+		require.NoError(t, err)
+	})
+
+	t.Run("leaves them to the replacement of a running AutoRemove container recreated for another", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		expectStop(api, mockContainerID, 1, nil)
+		expectWait(api, &removedWait, nil)
+
+		linked := recorded(runningAutoRemove...)
+		linked.SetLinkedToRestarting(true)
+
+		client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: true}
+
+		err := client.StopAndRemoveContainer(t.Context(), linked, time.Second)
+		require.NoError(t, err)
+	})
+}
+
+// TestClient_RemoveContainer_volumes verifies that RemoveContainer applies the
+// remove-volumes configuration option as StopAndRemoveContainer does. It
+// removes a container's anonymous volumes and then the volumes recreations
+// of it mounted by name, also when the container is already gone. A container
+// whose replacement keeps its anonymous volumes keeps both, and without the
+// option the removal keeps every volume.
+func TestClient_RemoveContainer_volumes(t *testing.T) {
+	t.Parallel()
+
+	keptVolume := []containerfixture.Update{
+		containerfixture.WithContainerState(dockerContainer.State{Running: false}),
+		containerfixture.WithLabels(map[string]string{labels.KeptVolumes: `[
+				{"destination": "/data", "volume": "anonymous-data", "form": "volume"}]`}),
+		containerfixture.WithBinds([]string{"anonymous-data:/data:nocopy"}),
+		containerfixture.WithInspectMounts([]dockerContainer.MountPoint{
+			{Type: dockerMount.TypeVolume, Name: "anonymous-data", Destination: "/data"},
+		}),
+	}
+
+	tests := []struct {
+		name          string
+		removeVolumes bool
+		linked        bool
+		gone          bool
+		wantAnonymous bool
+		wantKept      bool
+	}{
+		{name: "removes both with remove-volumes", removeVolumes: true, wantAnonymous: true, wantKept: true},
+		{name: "removes kept volumes of a container already gone", removeVolumes: true, gone: true, wantAnonymous: true, wantKept: true},
+		{name: "keeps both for a replacement that keeps them", removeVolumes: true, linked: true},
+		{name: "keeps both without remove-volumes"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			target := modelfixture.Container(keptVolume...)
+			target.SetLinkedToRestarting(tt.linked)
+
+			var removeErr error
+			if tt.gone {
+				removeErr = cerrdefs.ErrNotFound
+			}
+
+			api := newDockerAPI(t)
+			expectRemove(api, tt.wantAnonymous, removeErr)
+
+			if tt.wantKept {
+				api.EXPECT().VolumeRemove(mock.Anything, "anonymous-data", dockerClient.VolumeRemoveOptions{Force: false}).
+					Return(dockerClient.VolumeRemoveResult{}, nil).Once()
+			}
+
+			client := &Client{log: newTestLogger(t), api: api, RemoveVolumes: tt.removeVolumes}
+
+			require.NoError(t, client.RemoveContainer(t.Context(), target))
+		})
+	}
+}
+
+// TestClient_ListContainersNamed verifies that ListContainersNamed queries
+// the daemon for containers in every state whose name matches the pattern.
+// It leaves out containers listed or inspected in a removal state. A failed
+// listing returns its error.
+func TestClient_ListContainersNamed(t *testing.T) {
+	t.Parallel()
+
+	wantOptions := dockerClient.ContainerListOptions{
+		All:     true,
+		Filters: make(dockerClient.Filters).Add("name", container.TemporaryNamePattern),
+	}
+
+	t.Run("lists every state by name", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, wantOptions).Return(dockerClient.ContainerListResult{}, nil).Once()
+
+		containers, err := (&Client{log: newTestLogger(t), api: api}).
+			ListContainersNamed(t.Context(), container.TemporaryNamePattern)
+		require.NoError(t, err)
+		assert.Empty(t, containers)
+	})
+
+	// The strict mock fails on an inspect of a container in a removal state.
+	t.Run("leaves out containers the daemon is removing or left dead", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, wantOptions).
+			Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+				{ID: string(fixtureStopped.id), State: dockerContainer.StateExited},
+				{ID: "removing", State: dockerContainer.StateRemoving},
+				{ID: "dead", State: dockerContainer.StateDead},
+			}}, nil).Once()
+		expectContainerFixtures(t, api, fixtureStopped)
+
+		containers, err := (&Client{log: newTestLogger(t), api: api}).
+			ListContainersNamed(t.Context(), container.TemporaryNamePattern)
+		require.NoError(t, err)
+		require.Len(t, containers, 1)
+		assert.Equal(t, fixtureStopped.id, containers[0].ID())
+	})
+
+	t.Run("leaves out a container the daemon began removing after the list", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, wantOptions).
+			Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+				{ID: mockContainerID, State: dockerContainer.StateExited},
+			}}, nil).Once()
+		expectInspect(api, mockContainerID, inspectedIn(dockerContainer.StateRemoving), nil)
+		api.EXPECT().ImageInspect(mock.Anything, "").
+			Return(dockerClient.ImageInspectResult{}, notFoundError("no such image")).Once()
+
+		containers, err := (&Client{log: newTestLogger(t), api: api}).
+			ListContainersNamed(t.Context(), container.TemporaryNamePattern)
+		require.NoError(t, err)
+		assert.Empty(t, containers)
+	})
+
+	t.Run("returns a failed listing", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, wantOptions).
+			Return(dockerClient.ContainerListResult{}, daemonError("server error")).Once()
+
+		_, err := (&Client{log: newTestLogger(t), api: api}).
+			ListContainersNamed(t.Context(), container.TemporaryNamePattern)
+		require.Error(t, err)
+	})
+}
+
+// TestClient_ListContainerIDs verifies that the listing covers the containers
+// in every state and returns each ID.
+func TestClient_ListContainerIDs(t *testing.T) {
+	t.Parallel()
+
+	wantOptions := dockerClient.ContainerListOptions{All: true}
+
+	t.Run("returns the ID of every container", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, wantOptions).
+			Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+				{ID: "running", State: dockerContainer.StateRunning},
+				{ID: "exited", State: dockerContainer.StateExited},
+			}}, nil).Once()
+
+		ids, err := (&Client{log: newTestLogger(t), api: api}).ListContainerIDs(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, []container.ContainerID{"running", "exited"}, ids)
+	})
+
+	t.Run("returns a failed listing", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, wantOptions).
+			Return(dockerClient.ContainerListResult{}, daemonError("server error")).Once()
+
+		_, err := (&Client{log: newTestLogger(t), api: api}).ListContainerIDs(t.Context())
+		require.ErrorIs(t, err, errListContainersFailed)
+	})
+}
+
+// TestClient_ListContainersWithLabel verifies the listing's request and
+// result. The request filters by the label and by the states an update lists.
+// The result lists the inspected containers that pass the filter. A failed
+// listing returns its error after one attempt.
+func TestClient_ListContainersWithLabel(t *testing.T) {
+	t.Parallel()
+
+	const label = "com.centurylinklabs.watchtower.schedule"
+
+	t.Run("lists running containers with the label", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{
+			Filters: make(dockerClient.Filters).Add("status", "running").Add("label", label),
+		}).Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+			{ID: string(fixtureRunning.id), State: dockerContainer.StateRunning},
+		}}, nil).Once()
+		expectContainerFixtures(t, api, fixtureRunning)
+
+		labeled, err := (&Client{log: newTestLogger(t), api: api}).ListContainersWithLabel(t.Context(), label, nil)
+		require.NoError(t, err)
+		require.Len(t, labeled, 1)
+		assert.Equal(t, fixtureRunning.id, labeled[0].ID())
+	})
+
+	t.Run("lists stopped containers when updates include them and applies the filter", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{
+			Filters: make(dockerClient.Filters).Add("status", "running", "created", "exited").Add("label", label),
+		}).Return(dockerClient.ContainerListResult{Items: []dockerContainer.Summary{
+			{ID: string(fixtureRunning.id), State: dockerContainer.StateRunning},
+			{ID: string(fixtureStopped.id), State: dockerContainer.StateExited},
+		}}, nil).Once()
+		expectContainerFixtures(t, api, fixtureRunning, fixtureStopped)
+
+		client := &Client{log: newTestLogger(t), api: api, IncludeStopped: true}
+
+		labeled, err := client.ListContainersWithLabel(t.Context(), label, func(c filters.FilterableContainer) bool {
+			return c.Name() == "watchtower-stopped"
+		})
+		require.NoError(t, err)
+		require.Len(t, labeled, 1)
+		assert.Equal(t, fixtureStopped.id, labeled[0].ID())
+	})
+
+	t.Run("returns a failed listing without a retry", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, mock.Anything).
+			Return(dockerClient.ContainerListResult{}, daemonError("server error")).Once()
+
+		_, err := (&Client{log: newTestLogger(t), api: api}).ListContainersWithLabel(t.Context(), label, nil)
+		require.ErrorIs(t, err, errListContainersFailed)
+	})
+
+	// A caller that drops what the listing leaves out must not take a
+	// missing endpoint for a host without labeled containers.
+	t.Run("returns a not-found listing as a failure", func(t *testing.T) {
+		t.Parallel()
+
+		api := newDockerAPI(t)
+		api.EXPECT().ContainerList(mock.Anything, mock.Anything).
+			Return(dockerClient.ContainerListResult{}, fmt.Errorf("list: %w", cerrdefs.ErrNotFound)).Once()
+
+		_, err := (&Client{log: newTestLogger(t), api: api}).ListContainersWithLabel(t.Context(), label, nil)
+		require.ErrorIs(t, err, errListContainersFailed)
+	})
+}
+
+// TestClient_WatchContainerChanges verifies that the stream's filter lists
+// the container events that can add a container to the monitored ones.
+// Resuming a paused container is among them, because a listing leaves it out
+// while it is paused. The stream passes on each change and marks the starts.
+// When the daemon's stream ends, it ends with that stream's error.
+func TestClient_WatchContainerChanges(t *testing.T) {
+	t.Parallel()
+
+	wantOptions := dockerClient.EventsListOptions{
+		Filters: make(dockerClient.Filters).
+			Add("type", "container").
+			Add("event", "create", "start", "rename", "unpause"),
+	}
+
+	t.Run("passes on each change until the stream ends", func(t *testing.T) {
+		t.Parallel()
+
+		messages := make(chan dockerEvents.Message)
+		errs := make(chan error, 1)
+
+		api := newDockerAPI(t)
+		api.EXPECT().Events(mock.Anything, wantOptions).
+			Return(dockerClient.EventsResult{Messages: messages, Err: errs}).Once()
+
+		changes, ended := (&Client{log: newTestLogger(t), api: api}).WatchContainerChanges(t.Context())
+
+		messages <- dockerEvents.Message{Action: dockerEvents.ActionStart, Actor: dockerEvents.Actor{ID: "first"}}
+
+		assert.Equal(t, container.Change{ID: "first", Started: true}, <-changes)
+
+		for _, action := range []dockerEvents.Action{"create", "rename", "unpause"} {
+			messages <- dockerEvents.Message{Action: action, Actor: dockerEvents.Actor{ID: "second"}}
+
+			assert.Equal(t, container.Change{ID: "second", Started: false}, <-changes, action)
+		}
+
+		errs <- io.EOF
+
+		require.ErrorIs(t, <-ended, io.EOF)
+	})
+
+	t.Run("ends when the context ends before a change is read", func(t *testing.T) {
+		t.Parallel()
+
+		messages := make(chan dockerEvents.Message)
+
+		api := newDockerAPI(t)
+		api.EXPECT().Events(mock.Anything, wantOptions).
+			Return(dockerClient.EventsResult{Messages: messages, Err: make(chan error)}).Once()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		_, ended := (&Client{log: newTestLogger(t), api: api}).WatchContainerChanges(ctx)
+
+		// Nobody reads the change, which leaves the context to end the stream.
+		messages <- dockerEvents.Message{Actor: dockerEvents.Actor{ID: "unread"}}
+
+		cancel()
+
+		require.ErrorIs(t, <-ended, context.Canceled)
+	})
 }

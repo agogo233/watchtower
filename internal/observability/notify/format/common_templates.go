@@ -9,7 +9,7 @@ var commonTemplates = map[string]string{
 	// It iterates over .Entries, checking each entry's Message to format specific container lifecycle events.
 	// Handles messages: "Found new image" (new image available), "Stopping container" (stopping old container),
 	// "Started new container" (new container started), "Stopping linked container" (stopping linked container),
-	// "Started linked container" (linked container started), "Removing image" (image cleanup completed),
+	// "Removing image" (image cleanup completed),
 	// "Failed to list containers for image usage check, skipping removal" (image cleanup skipped),
 	// "Image is within cooldown period - not eligible for update" (image too new for update), "Image age exceeds cooldown - eligible for update" (image old enough),
 	// "Image creation time unavailable - update check unavailable" (image age could not be determined from registry),
@@ -19,13 +19,20 @@ var commonTemplates = map[string]string{
 	// "Docker image usage budget enabled" (startup budget configuration),
 	// "Registry rate limit retries exhausted. Container failed for this cycle" (update failed on a registry rate limit),
 	// "Could not update container" (update failed after its check),
-	// "Could not reconnect container to the network of a recreated container"
-	// (a container sharing a recreated container's network could not join the new one),
+	// "Could not reconnect container to a recreated container"
+	// (Watchtower could not recreate a container that shares a recreated container's network or links to it),
 	// "Could not inspect a container Compose created. It may lose its network if it joins a recreated container"
 	// (a container from a Compose apply could not be checked for a shared network),
+	// "Restored container name after an interrupted update" and
+	// "Could not restore container name after an interrupted update"
+	// (a container an interrupted update left renamed took its name back, or could not),
+	// "Could not start container after an interrupted update"
+	// (a container an interrupted update stopped could not start and keeps its temporary name),
 	// "Ignoring depends-on entry that names no container" (depends-on label entry matched nothing),
 	// "Skipping container update (self-dependency)" (container depends on itself),
 	// "Skipping container update (circular dependency)" (container is in a dependency cycle),
+	// "Skipping container update (a container that depends on it is not recreated)"
+	// (container held for a dependent that is not recreated),
 	// "Could not identify Watchtower's own container. Self-updates are disabled and old instances will not be removed"
 	// (self-updates disabled at startup),
 	// "Could not inspect Watchtower's own container. Self-updates are disabled"
@@ -46,6 +53,10 @@ var commonTemplates = map[string]string{
 	// "Could not pull image" (the container engine could not pull a container's image),
 	// "Could not update container. Its configuration cannot be recreated"
 	// (a stale container's configuration failed the recreation check),
+	// "Ignoring invalid schedule label"
+	// (a schedule label was not a valid cron expression),
+	// "Ignoring schedule label. The container-schedules option is off"
+	// (a container has a schedule label while that option is off),
 	// "Invalid pre-check timeout value, using default", "Invalid post-check timeout value, using default",
 	// "Invalid pre-update timeout value, using default" and
 	// "Invalid post-update timeout value, using default"
@@ -68,8 +79,6 @@ var commonTemplates = map[string]string{
     Started new container: {{index $e.Data "container"}} ({{with (index $e.Data "new_id")}}{{.}}{{else}}unknown{{end}})
 {{- else if eq $msg "Stopping linked container" -}}
     Stopped linked container: {{index $e.Data "container"}} ({{with (index $e.Data "id")}}{{.}}{{else}}unknown{{end}})
-{{- else if eq $msg "Started linked container" -}}
-    Started linked container: {{index $e.Data "container"}} ({{with (index $e.Data "new_id")}}{{.}}{{else}}unknown{{end}})
 {{- else if eq $msg "Removing image" -}}
     Cleaned up old image: {{with (index $e.Data "image_name")}}{{.}}{{else}}unknown{{end}} ({{with (index $e.Data "image_id")}}{{.}}{{else}}unknown{{end}})
 {{- else if eq $msg "Failed to list containers for image usage check, skipping removal" -}}
@@ -134,16 +143,24 @@ var commonTemplates = map[string]string{
     Skipped {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}: invalid git-host
 {{- else if or (eq $msg "Registry rate limit retries exhausted. Container failed for this cycle") (eq $msg "Could not update container") -}}
     Update failed for {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}} ({{with (index $e.Data "image")}}{{.}}{{else}}unknown{{end}}){{with (index $e.Data "error")}}: {{.}}{{end}}
-{{- else if eq $msg "Could not reconnect container to the network of a recreated container" -}}
-    Could not reconnect {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}} to the network of {{with (index $e.Data "network_container")}}{{.}}{{else}}a recreated container{{end}}{{with (index $e.Data "error")}}: {{.}}{{end}}
+{{- else if eq $msg "Could not reconnect container to a recreated container" -}}
+    Could not reconnect {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}} to {{with (index $e.Data "network_container")}}the network of {{.}}{{else}}a recreated container{{end}}{{with (index $e.Data "error")}}: {{.}}{{end}}
 {{- else if eq $msg "Could not inspect a container Compose created. It may lose its network if it joins a recreated container" -}}
     Could not inspect {{with (index $e.Data "container_id")}}container {{.}}{{else}}a container{{end}} that Compose created. It may lose its network if it joins a recreated container{{with (index $e.Data "error")}}: {{.}}{{end}}
+{{- else if eq $msg "Restored container name after an interrupted update" -}}
+    Restored the name of {{with (index $e.Data "container")}}{{.}}{{else}}a container{{end}} after an interrupted update
+{{- else if eq $msg "Could not restore container name after an interrupted update" -}}
+    Could not restore the name of {{with (index $e.Data "container")}}{{.}}{{else}}a container{{end}} after an interrupted update{{with (index $e.Data "error")}}: {{.}}{{end}}
+{{- else if eq $msg "Could not start container after an interrupted update" -}}
+    Could not start {{with (index $e.Data "container")}}{{.}}{{else}}a container{{end}} after an interrupted update{{with (index $e.Data "error")}}: {{.}}{{end}}
 {{- else if eq $msg "Ignoring depends-on entry that names no container" -}}
     Ignored depends-on {{with (index $e.Data "depends_on")}}{{.}}{{else}}entry{{end}} for {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}: no container has that name
 {{- else if eq $msg "Skipping container update (self-dependency)" -}}
     Skipped {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}: depends on itself
 {{- else if eq $msg "Skipping container update (circular dependency)" -}}
     Skipped {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}: circular dependency
+{{- else if eq $msg "Skipping container update (a container that depends on it is not recreated)" -}}
+    Skipped {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}: {{with (index $e.Data "dependent")}}{{.}}{{else}}a container{{end}} depends on it and is not recreated
 {{- else if eq $msg "Invalid pre-check timeout value, using default" -}}
     Invalid pre-check timeout{{with (index $e.Data "value")}} "{{.}}"{{end}} for {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}. Using the default of 1 minute
 {{- else if eq $msg "Invalid post-check timeout value, using default" -}}
@@ -152,6 +169,10 @@ var commonTemplates = map[string]string{
     Invalid pre-update timeout{{with (index $e.Data "value")}} "{{.}}"{{end}} for {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}. Using the default of 1 minute
 {{- else if eq $msg "Invalid post-update timeout value, using default" -}}
     Invalid post-update timeout{{with (index $e.Data "value")}} "{{.}}"{{end}} for {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}. Using the default of 1 minute
+{{- else if eq $msg "Ignoring invalid schedule label" -}}
+    Ignoring the invalid schedule{{with (index $e.Data "value")}} "{{.}}"{{end}} of {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}
+{{- else if eq $msg "Ignoring schedule label. The container-schedules option is off" -}}
+    Ignoring the schedule{{with (index $e.Data "value")}} "{{.}}"{{end}} of {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}. The container-schedules option is off
 {{- else if eq $msg "Could not update container. Its configuration cannot be recreated" -}}
     Could not update {{with (index $e.Data "container")}}{{.}}{{else}}container{{end}}{{with (index $e.Data "error")}}: {{.}}{{end}}
 {{- else if eq $msg "Recovered orphaned Watchtower container" -}}

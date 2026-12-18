@@ -18,7 +18,6 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/meta"
 	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
-	registryConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/registry"
 )
 
 // Errors for image age retrieval operations.
@@ -87,10 +86,10 @@ type imageConfig struct {
 // It handles multi-platform images by selecting the correct platform manifest
 // and follows redirects for blob requests.
 //
-// The cooldown platform in settings selects the platform manifest. Its OS and
-// architecture default to the runtime platform, which allows cross-platform
-// monitoring, and its variant (e.g., "v7", "v8") disambiguates ARM images with
-// multiple variants.
+// The cooldown platform in the session's settings selects the platform
+// manifest. Its OS and architecture default to the runtime platform to allow
+// cross-platform monitoring, while its variant (for example "v7" or "v8")
+// disambiguates ARM images with multiple variants.
 //
 // This function does NOT download the image layers — only the manifest and config
 // blob (typically <15KB total) are fetched.
@@ -99,8 +98,7 @@ type imageConfig struct {
 //   - ctx: Context for cancellation and timeout control.
 //   - c: Container whose image creation time to fetch.
 //   - registryAuth: Base64-encoded registry credentials.
-//   - settings: Registry request settings.
-//   - limiter: Rate limiter shared by registry requests. Must not be nil.
+//   - session: The scan's registry session. Must not be nil.
 //
 // Returns:
 //   - time.Time: The image creation timestamp from the registry config.
@@ -109,76 +107,39 @@ func FetchImageCreationTime(log *zerolog.Logger,
 	ctx context.Context,
 	c *container.Container,
 	registryAuth string,
-	settings registryConfig.Registry,
-	limiter *ratelimit.Limiter,
+	session *auth.Session,
 ) (time.Time, error) {
-	fields := map[string]any{
-		"container": c.Name(),
-		"image":     c.ImageName(),
-	}
-
 	// Determine target platform (supports cross-platform monitoring overrides).
-	targetOS := settings.CooldownPlatform.OS
-	targetArch := settings.CooldownPlatform.Architecture
-	targetVariant := settings.CooldownPlatform.Variant
+	targetOS := session.Settings.CooldownPlatform.OS
+	targetArch := session.Settings.CooldownPlatform.Architecture
+	targetVariant := session.Settings.CooldownPlatform.Variant
 
-	// Transform auth credentials into usable format.
-	registryAuth = auth.TransformAuth(log, registryAuth)
+	// Without a tag or mirror endpoints, the lookup requests the container's own
+	// image reference from the canonical registry.
+	lookup, release, err := newDigestLookup(log, ctx, c, registryAuth, session, "", nil)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: %w", errFetchManifestFailed, err)
+	}
+	defer release()
 
-	// Use the cached HTTP client for registry requests.
-	client := auth.NewAuthClient(log, settings)
-
-	_, originalHost, parsedURL, err := buildManifestURL(log, c, settings, "")
+	target, err := lookup.resolve(ctx, &lookup.endpoints[0])
 	if err != nil {
 		return time.Time{}, fmt.Errorf("%w: %w", errFetchManifestFailed, err)
 	}
 
-	limitKey, release, holdErr := limiter.HoldAnonymous(ctx, originalHost, registryAuth != "")
-	if holdErr != nil {
-		return time.Time{}, fmt.Errorf("%w: %w", errFetchManifestFailed, holdErr)
-	}
-	defer release()
-
-	// Obtain an authentication token for the registry.
-	result, err := limiter.DoValue(ctx, log, limitKey, func() (auth.TokenResult, error) {
-		return auth.GetToken(log,
-			ctx,
-			c,
-			registryAuth,
-			client,
-			settings,
-			"",
-		)
-	})
-	if err != nil {
-		log.Debug().
-			Err(err).
-			Fields(fields).
-			Msg("Failed to get auth token for image age check")
-
-		return time.Time{},
-			fmt.Errorf("%w: %w", errFetchManifestFailed, err)
-	}
-
-	token := result.Token
-
-	// A challenge redirected to another host sends the manifest request there
-	// first, with the original host as the fallback.
-	if redirectHost := challengeRedirectHost(result, originalHost); redirectHost != "" {
-		parsedURL.Host = redirectHost
-	}
+	fields := lookup.fields
 
 	configDigest, manifestURL, err := fetchManifestForAge(log,
 		ctx,
-		client,
-		limiter,
-		token,
-		parsedURL,
+		lookup.client,
+		session.Limiter,
+		target.token,
+		target.parsedURL,
 		targetOS,
 		targetArch,
 		targetVariant,
-		originalHost,
-		limitKey,
+		lookup.original,
+		lookup.limitKey,
 		fields,
 	)
 	if err != nil {
@@ -193,12 +154,12 @@ func FetchImageCreationTime(log *zerolog.Logger,
 	// The config blob comes from the host that served the manifest.
 	configBody, err := fetchConfigBlob(log,
 		ctx,
-		client,
-		limiter,
+		lookup.client,
+		session.Limiter,
 		manifestURL,
 		configDigest,
-		token,
-		limitKey,
+		target.token,
+		lookup.limitKey,
 		fields,
 	)
 	if err != nil {
@@ -239,9 +200,9 @@ func FetchImageCreationTime(log *zerolog.Logger,
 
 // fetchManifestAcrossHosts fetches manifest bytes from the registry with host-based retry.
 //
-// It requests the manifest from the host in parsedURL. When that host is the
-// one the registry's challenge redirected to and it answers 401 or 404, it
-// retries once on originalHost, as the digest check does.
+// It requests the manifest from parsedURL. When parsedURL is on the challenge's
+// redirect target and the response status is 401 or 404, it retries once with
+// the canonical manifest URL's scheme and host, as the digest check does.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
@@ -249,7 +210,7 @@ func FetchImageCreationTime(log *zerolog.Logger,
 //   - limiter: Rate limiter shared by registry requests.
 //   - parsedURL: Parsed manifest URL, on the redirect host when there is one.
 //   - token: Authentication token for the Authorization header.
-//   - originalHost: The image registry's host.
+//   - original: The scheme and host of the canonical manifest URL.
 //   - limitKey: Rate-limit host key from [ratelimit.Scope].
 //   - fields: Logging fields for context.
 //
@@ -263,7 +224,9 @@ func fetchManifestAcrossHosts(log *zerolog.Logger,
 	client auth.Client,
 	limiter *ratelimit.Limiter,
 	parsedURL *url.URL,
-	token, originalHost, limitKey string,
+	token string,
+	original url.URL,
+	limitKey string,
 	fields map[string]any,
 ) ([]byte, *url.URL, string, error) {
 	body, contentType, status, err := fetchManifest(log, ctx, client, limiter, parsedURL, token, limitKey, fields)
@@ -271,17 +234,17 @@ func fetchManifestAcrossHosts(log *zerolog.Logger,
 		return body, parsedURL, contentType, nil
 	}
 
-	if !retriesOnOriginalHost(status, parsedURL.Host, originalHost) {
+	if !retriesOnOriginalHost(status, parsedURL.Host, original.Host) {
 		return nil, nil, "", err
 	}
 
 	log.Debug().
 		Fields(fields).
-		Str("original_host", originalHost).
+		Str("original_host", original.Host).
 		Msg("Manifest request failed on the redirect host, retrying on the original host")
 
 	originalURL := *parsedURL
-	originalURL.Host = originalHost
+	moveToOrigin(&originalURL, original)
 
 	body, contentType, _, err = fetchManifest(log, ctx, client, limiter, &originalURL, token, limitKey, fields)
 	if err != nil {
@@ -386,7 +349,7 @@ func fetchManifest(log *zerolog.Logger,
 //   - targetOS: Target OS for platform selection (empty for runtime.GOOS).
 //   - targetArch: Target architecture for platform selection (empty for runtime.GOARCH).
 //   - targetVariant: Target variant for platform selection (empty for any variant).
-//   - originalHost: The image registry's host.
+//   - original: The scheme and host of the canonical manifest URL.
 //   - limitKey: Rate-limit host key from [ratelimit.Scope].
 //   - fields: Logging fields for context.
 //
@@ -400,7 +363,9 @@ func fetchManifestForAge(log *zerolog.Logger,
 	limiter *ratelimit.Limiter,
 	token string,
 	parsedURL *url.URL,
-	targetOS, targetArch, targetVariant, originalHost, limitKey string,
+	targetOS, targetArch, targetVariant string,
+	original url.URL,
+	limitKey string,
 	fields map[string]any,
 ) (string, *url.URL, error) {
 	body, servedURL, contentType, err := fetchManifestAcrossHosts(log,
@@ -409,7 +374,7 @@ func fetchManifestForAge(log *zerolog.Logger,
 		limiter,
 		parsedURL,
 		token,
-		originalHost,
+		original,
 		limitKey,
 		fields,
 	)

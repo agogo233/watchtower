@@ -40,9 +40,10 @@ type HandoffClient interface {
 
 	// StopContainer stops the container. The stop waits up to timeout.
 	StopContainer(ctx context.Context, target *container.Container, timeout time.Duration) error
-	// StartContainer creates and starts a container from the given container's
-	// configuration and returns the new container's ID.
-	StartContainer(ctx context.Context, target *container.Container) (container.ContainerID, error)
+	// CreateContainer creates a container from the target's configuration
+	// under the name passed in, without starting it, and returns the new
+	// container's ID.
+	CreateContainer(ctx context.Context, target *container.Container, name string) (container.ContainerID, error)
 	// StartContainerByID starts an existing container.
 	StartContainerByID(ctx context.Context, containerID container.ContainerID) error
 	// RemoveContainer removes the container.
@@ -76,6 +77,11 @@ const orchestratorTimeout = 5 * time.Minute
 
 // orchestratorStopTimeout defines the timeout for stopping the old container.
 const orchestratorStopTimeout = 30 * time.Second
+
+// orchestratorReplacementTimeout bounds creating, starting and verifying the
+// replacement once the old container is gone, which runs detached from the
+// orchestration context.
+const orchestratorReplacementTimeout = 2 * time.Minute
 
 // orchestratorCreateTimeout is the timeout for the detached context used when
 // creating the ephemeral orchestrator container.
@@ -170,9 +176,13 @@ func StartOrchestrator(log *zerolog.Logger, ctx context.Context,
 	)
 	defer cancelDetached()
 
-	// The image name from the source container reflects the latest pulled image.
-	// This is the same image the ephemeral container will use.
+	// The image name from the source container reflects the latest pulled
+	// image. A container recreated because of another container keeps the
+	// image it runs, and the orchestrator receives that image's ID instead.
 	newImage := sourceContainer.ImageName()
+	if info := sourceContainer.ContainerInfo(); sourceContainer.RestartsForAnother() && info != nil && info.Image != "" {
+		newImage = info.Image
+	}
 
 	// Compute the container chain for lineage tracking. The orchestrator will
 	// set this on the new container's labels via the WT_ORCHESTRATOR_CONTAINER_CHAIN
@@ -237,6 +247,8 @@ func StartOrchestrator(log *zerolog.Logger, ctx context.Context,
 //
 // Stop before create releases published host ports. Rename keeps the stopped
 // predecessor for recovery if create or start fails (restore name and start).
+// A predecessor with the AutoRemove option is deleted by Docker on stop and
+// skips the rename, so a failed create or start has nothing to restore.
 //
 // RunOrchestrator logs each failure before returning it, at error level, or at
 // debug level when a stop signal that canceled ctx caused it.
@@ -380,7 +392,8 @@ func readOrchestratorEnv() (orchestratorEnv, error) {
 //
 // Sequence:
 //  1. Inspect the old container and propagate the chain label.
-//  2. Pin Config.Image to newImage for create and point the replacement at
+//  2. Pin Config.Image to newImage for create, or keep the image the old
+//     container runs when newImage is its ID. Point the replacement at
 //     the network container by name when its ID names a removed container.
 //  3. Stop the old container (frees host ports).
 //  4. Rename the stopped old container off the original name.
@@ -393,6 +406,11 @@ func readOrchestratorEnv() (orchestratorEnv, error) {
 // predecessor available for recovery. When the rename fails, the old container
 // is started again. On create/start/verify failure after rename, the original
 // name is restored and the old container is started again.
+//
+// Docker deletes a running predecessor with the AutoRemove option when it
+// stops, so its replacement takes the free name without a rename. Once the
+// predecessor is gone, neither a stop signal nor the handoff's deadline ends
+// the handoff. A replacement that fails then leaves no Watchtower running.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeouts.
@@ -427,7 +445,14 @@ func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 	oldImageID := oldContainer.ImageID()
 	oldImageName := oldContainer.ImageName()
 
-	pinContainerCreateImage(oldContainer, env.newImage, clog)
+	// A new image that is the ID of the image the old container runs means
+	// another container caused the recreation. Marking the old container as
+	// linked to a restarting container makes its replacement keep that image.
+	if info := oldContainer.ContainerInfo(); info != nil && env.newImage == info.Image {
+		oldContainer.SetLinkedToRestarting(true)
+	} else {
+		pinContainerCreateImage(oldContainer, env.newImage, clog)
+	}
 
 	// Inspecting the old container replaces the network container's ID with
 	// its name when that container still exists, and the replacement joins
@@ -437,14 +462,21 @@ func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 		oldContainer.SetNetworkContainer(env.networkContainer)
 	}
 
-	// Free host ports before create. Keep the container so rename can preserve
-	// it for recovery if the replacement fails.
+	// Free host ports before create.
 	oldGone, err := stopOldContainer(ctx, client, clog, oldContainer)
 	if err != nil {
 		return err
 	}
 
-	if !oldGone {
+	if oldGone {
+		// With no predecessor left to start again, a replacement cut short by
+		// a stop signal or the handoff's deadline would leave no Watchtower
+		// running.
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), orchestratorReplacementTimeout)
+		defer cancel()
+	} else {
 		// A predecessor that already has its old name from an earlier attempt
 		// is not renamed again. Recovery depends only on the predecessor still
 		// existing, so it restores and restarts that one too.
@@ -458,12 +490,11 @@ func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 		}
 	}
 
-	newContainerID, err := createAndStartNewContainer(
-		ctx,
-		client,
-		clog,
-		oldContainer,
-	)
+	// CreateContainer builds the replacement from the old container's
+	// configuration, which already specifies the image to run. The
+	// replacement takes the original name, since a predecessor that an
+	// earlier attempt left under its old name still has that name.
+	newContainerID, err := client.CreateContainer(ctx, oldContainer, env.originalName)
 	if err != nil {
 		// Recover any existing predecessor, including one already renamed to
 		// watchtower-old-* from an earlier attempt.
@@ -471,10 +502,10 @@ func orchestrateSelfUpdate(log *zerolog.Logger, ctx context.Context,
 			restoreAndStartOldContainer(ctx, client, clog, oldContainer, env.originalName)
 		}
 
-		return err
+		return err //nolint:wrapcheck // The client's error already names the failed create.
 	}
 
-	err = ensureContainerRunning(ctx, client, clog, newContainerID)
+	err = startNewContainer(ctx, client, clog, newContainerID)
 	if err != nil {
 		// A stop timeout set on the container takes precedence over the 30
 		// seconds passed to the stop, so the removal's bound follows the longer.
@@ -563,7 +594,7 @@ func restoreAndStartOldContainer(
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orchestratorRecoveryTimeout)
 	defer cancel()
 
-	err := client.RenameContainer(recoveryCtx, oldContainer, originalName)
+	err := client.RenameContainer(recoveryCtx, oldContainer.ID(), originalName)
 	if err != nil {
 		clog.Error().
 			Err(err).
@@ -620,7 +651,7 @@ func restartOldContainer(
 
 // inspectOldContainer retrieves the old container's configuration and propagates
 // the container chain label to it. The chain label is set on the old container's
-// config so that StartContainer's GetCreateConfig() includes it on the new container.
+// config so that the create config includes it on the new container.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeouts.
@@ -655,16 +686,12 @@ func inspectOldContainer(
 		return nil, err //nolint:wrapcheck // The client's error already names the failed inspect.
 	}
 
-	if !oldContainer.IsRunning() {
-		clog.Warn().Msg("Old container is not running - proceeding with creation only")
-	}
-
 	clog.Debug().
 		Str("old_name", oldContainer.Name()).
 		Msg("Inspected old container successfully")
 
 	// Propagate the container chain label to the old container's config, so
-	// StartContainer's GetCreateConfig() includes the label on the new container.
+	// the create config includes the label on the new container.
 	if containerChain != "" {
 		oldContainer.SetLabel(labels.ContainerChain, containerChain)
 		clog.Debug().
@@ -677,13 +704,15 @@ func inspectOldContainer(
 
 // stopOldContainer stops the old container so published host ports are released
 // before the replacement is created. The container is left in place for rename
-// and optional recovery.
+// and optional recovery, unless Docker deletes it on stop because it runs with
+// the AutoRemove option. The call then waits for that deletion, so the name is
+// free when it returns.
 //
 // A stop that has begun runs to its end with a context of its own, bounded by
 // the longer of 30 seconds and the container's stop timeout plus 30 seconds.
-// A stop signal that cancels ctx during it therefore leaves the container
-// stopped, and the rename that follows fails on ctx and starts the container
-// again. When ctx has ended before the stop begins, the container is left
+// A stop signal that cancels ctx during it therefore still leaves the
+// container stopped, or deleted when it runs with the AutoRemove option.
+// When ctx has ended before the stop begins, the container is left
 // running. A failed stop is checked against the container's state with a
 // context of its own, bounded like a recovery step.
 //
@@ -694,7 +723,7 @@ func inspectOldContainer(
 //   - oldContainer: The old Watchtower container to stop.
 //
 // Returns:
-//   - oldGone: True when the container is already absent (NotFound on stop).
+//   - oldGone: True when the container is absent after the stop.
 //   - error: Non-nil if stopping fails fatally while the container still runs.
 func stopOldContainer(
 	ctx context.Context,
@@ -716,11 +745,17 @@ func stopOldContainer(
 	)
 	defer cancelStop()
 
-	err := client.StopContainer(
-		stopCtx,
-		oldContainer,
-		orchestratorStopTimeout,
-	)
+	// A rename that loses the race against Docker's deletion of the container
+	// would end the handoff before any replacement exists.
+	removedOnStop := oldContainer.RemovedOnStop()
+
+	var err error
+	if removedOnStop {
+		err = client.StopAndRemoveContainer(stopCtx, oldContainer, orchestratorStopTimeout)
+	} else {
+		err = client.StopContainer(stopCtx, oldContainer, orchestratorStopTimeout)
+	}
+
 	if err != nil {
 		if cerrdefs.IsNotFound(err) {
 			clog.Debug().Msg("Old container already removed")
@@ -762,7 +797,7 @@ func stopOldContainer(
 
 	clog.Debug().Msg("Old container stopped")
 
-	return false, nil
+	return removedOnStop, nil
 }
 
 // removeOldContainer removes the renamed predecessor after a successful handoff.
@@ -865,56 +900,19 @@ func removeOldImage(
 	}
 }
 
-// createAndStartNewContainer creates and starts a new container using the old
-// container's configuration. StartContainer handles config extraction, container
-// creation, renaming, network attachment, and starting.
-//
-// StartContainer resolves the image from the source container's config
-// (GetCreateConfig().Image), which orchestrateSelfUpdate pins to the
-// WT_ORCHESTRATOR_NEW_IMAGE reference beforehand.
+// startNewContainer starts the new Watchtower container and confirms it
+// runs.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeouts.
 //   - client: Container client for Docker operations.
 //   - clog: Logger with container context fields.
-//   - oldContainer: The old container whose config is used for the new one.
+//   - containerID: ID of the container to start.
 //
 // Returns:
-//   - container.ContainerID: ID of the newly created container.
-//   - error: Non-nil if creation or starting fails.
-func createAndStartNewContainer(
-	ctx context.Context,
-	client HandoffClient,
-	clog *zerolog.Logger,
-	oldContainer *container.Container,
-) (container.ContainerID, error) {
-	clog.Debug().Msg("Creating and starting new Watchtower container")
-
-	newContainerID, err := client.StartContainer(
-		ctx,
-		oldContainer,
-	)
-	if err != nil {
-		return "", err //nolint:wrapcheck // The client's error already names the failed create or start.
-	}
-
-	return newContainerID, nil
-}
-
-// ensureContainerRunning verifies the container is running and starts it
-// explicitly if needed. StartContainer may create the container without
-// starting it if the source container was stopped and the reviveStopped
-// option is not enabled.
-//
-// Parameters:
-//   - ctx: Context for cancellation and timeouts.
-//   - client: Container client for Docker operations.
-//   - clog: Logger with container context fields.
-//   - containerID: ID of the container to verify and start.
-//
-// Returns:
-//   - error: Non-nil if the container cannot be verified or started.
-func ensureContainerRunning(
+//   - error: Non-nil if the start fails or the container does not run after
+//     it.
+func startNewContainer(
 	ctx context.Context,
 	client HandoffClient,
 	clog *zerolog.Logger,
@@ -922,29 +920,14 @@ func ensureContainerRunning(
 ) error {
 	clog.Debug().
 		Str("new_id", containerID.ShortID()).
-		Msg("Verifying new container is running")
+		Msg("Starting new Watchtower container")
 
-	ctr, err := client.GetContainer(ctx, containerID)
-	if err != nil {
-		return err //nolint:wrapcheck // The client's error already names the failed inspect.
-	}
-
-	if ctr.IsRunning() {
-		clog.Debug().Msg("New container verified as running")
-
-		return nil
-	}
-
-	// Container was created but not started. Start it explicitly.
-	clog.Debug().Msg("New container was created but not started, starting it now")
-
-	err = client.StartContainerByID(ctx, containerID)
+	err := client.StartContainerByID(ctx, containerID)
 	if err != nil {
 		return err //nolint:wrapcheck // The client's error already names the failed start.
 	}
 
-	// Re-verify the container is running after the explicit start call.
-	ctr, err = client.GetContainer(ctx, containerID)
+	ctr, err := client.GetContainer(ctx, containerID)
 	if err != nil {
 		return err //nolint:wrapcheck // The client's error already names the failed inspect.
 	}

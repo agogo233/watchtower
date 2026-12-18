@@ -141,7 +141,7 @@ func TestUpdateAction_Restarts(t *testing.T) {
 			require.Len(t, report.Updated(), 1)
 			assert.Empty(t, cleanupImageInfos, "No cleanup for renamed Watchtower container")
 			assert.Equal(t, int32(0), client.TestData.StopContainerCount.Load(), "StopContainer should not be called for old Watchtower (handled by cleanup logic)")
-			assert.Equal(t, int32(1), client.TestData.StartContainerCount.Load(), "StartContainer should be called for Watchtower restart")
+			assert.Equal(t, int32(1), client.TestData.StartContainerByIDCount.Load(), "StartContainerByID should be called for Watchtower restart")
 			assert.Equal(t, int32(1), client.TestData.RenameContainerCount.Load(), "RenameContainer should be called once")
 			assert.Equal(t, int32(1), client.TestData.IsContainerStaleCount.Load(), "IsContainerStale should be called once for Watchtower")
 		})
@@ -1424,7 +1424,6 @@ func TestUpdateAction_Restarts(t *testing.T) {
 						},
 						StopOrder:   []string{},
 						CreateOrder: []string{},
-						StartOrder:  []string{},
 					},
 					false,
 					false,
@@ -1440,9 +1439,9 @@ func TestUpdateAction_Restarts(t *testing.T) {
 				require.Len(t, report.Updated(), 1)
 				require.Len(t, report.Restarted(), 2)
 
-				// Dependents stop first, and dependencies are created first.
+				// Dependents stop first while the replacements of dependencies start first.
 				assert.Equal(t, []string{"priority-a", "priority-b", "priority-c"}, client.TestData.StopOrder)
-				assert.Equal(t, []string{"priority-c", "priority-b", "priority-a"}, client.TestData.CreateOrder)
+				assert.Equal(t, []string{"priority-c", "priority-b", "priority-a"}, client.TestData.StartOrder)
 			})
 
 			t.Run("should handle mixed update types in restart sequences", func(t *testing.T) {

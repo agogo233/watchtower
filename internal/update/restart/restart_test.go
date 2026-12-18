@@ -28,6 +28,7 @@ import (
 	mockUpdate "github.com/nicholas-fedor/watchtower/internal/update/mocks"
 	updateParams "github.com/nicholas-fedor/watchtower/internal/update/params"
 	mockRestart "github.com/nicholas-fedor/watchtower/internal/update/restart/mocks"
+	"github.com/nicholas-fedor/watchtower/internal/update/selfupdate"
 	"github.com/nicholas-fedor/watchtower/internal/update/state"
 )
 
@@ -87,13 +88,13 @@ func newWatchtowerContainer() *container.Container {
 	)
 }
 
-// Test_restartStaleContainer verifies when restarting a stale Watchtower
-// container renames it first, including run-once mode, an existing old name,
-// and an ephemeral self-update handoff.
+// Test_restartStaleContainer verifies that restarting a stale Watchtower
+// container renames it unless it already has its old name and that an
+// ephemeral self-update counts as a completed handoff.
 func Test_restartStaleContainer(t *testing.T) {
 	t.Parallel()
 
-	t.Run("should not rename Watchtower container in run-once mode", func(t *testing.T) {
+	t.Run("should rename Watchtower container", func(t *testing.T) {
 		t.Parallel()
 
 		client := mockUpdate.CreateFakeClient(
@@ -120,49 +121,9 @@ func Test_restartStaleContainer(t *testing.T) {
 			false,
 			false,
 		)
-		params := updateParams.Params{
-			RunOnce: true,
-		}
+		params := updateParams.Params{}
 		testContainer := client.TestData.Containers[0]
-		newID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), testContainer, "", client, params)
-		require.NoError(t, err)
-		assert.False(t, renamed)
-		assert.Equal(t, int32(0), client.TestData.RenameContainerCount.Load())
-		assert.NotEmpty(t, newID)
-	})
-
-	t.Run("should rename Watchtower container when not in run-once mode", func(t *testing.T) {
-		t.Parallel()
-
-		client := mockUpdate.CreateFakeClient(
-			&mockUpdate.TestData{
-				Containers: []*container.Container{
-					mockUpdate.CreateMockContainerWithConfig(
-						"watchtower",
-						"/watchtower",
-						"watchtower:latest",
-						true,
-						false,
-						time.Now(),
-						&dockerContainer.Config{
-							Labels: map[string]string{
-								"com.centurylinklabs.watchtower": "true",
-							},
-						},
-					),
-				},
-				Staleness: map[string]bool{
-					"watchtower": true,
-				},
-			},
-			false,
-			false,
-		)
-		params := updateParams.Params{
-			RunOnce: false,
-		}
-		testContainer := client.TestData.Containers[0]
-		newID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), testContainer, "", client, params)
+		newID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), testContainer, nil, client, params)
 		require.NoError(t, err)
 		assert.True(t, renamed)
 		assert.Equal(t, int32(1), client.TestData.RenameContainerCount.Load())
@@ -196,11 +157,9 @@ func Test_restartStaleContainer(t *testing.T) {
 			false,
 			false,
 		)
-		params := updateParams.Params{
-			RunOnce: false,
-		}
+		params := updateParams.Params{}
 		testContainer := client.TestData.Containers[0]
-		newID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), testContainer, "", client, params)
+		newID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), testContainer, nil, client, params)
 		require.NoError(t, err)
 		assert.True(t, renamed)
 		assert.Equal(t, int32(0), client.TestData.RenameContainerCount.Load())
@@ -239,7 +198,7 @@ func Test_restartStaleContainer(t *testing.T) {
 			Cleanup:             true,
 		}
 		testContainer := client.TestData.Containers[0]
-		newID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), testContainer, "", client, params)
+		newID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), testContainer, nil, client, params)
 		require.NoError(t, err)
 		assert.True(t, renamed)
 		assert.Empty(t, newID)
@@ -329,10 +288,8 @@ func TestDetachedContext(t *testing.T) {
 				)
 
 				// Configure params with the test timeout value.
-				// RunOnce is false to enable the rename path which uses the detached context.
 				params := updateParams.Params{
 					Timeout: tc.timeout,
-					RunOnce: false,
 				}
 
 				testContainer := client.TestData.Containers[0]
@@ -341,7 +298,7 @@ func TestDetachedContext(t *testing.T) {
 				newID, renamed, err := restartStaleContainer(newTestLogger(t),
 					context.WithValue(t.Context(), callerKey{}, "caller"),
 					testContainer,
-					"",
+					nil,
 					client,
 					params,
 				)
@@ -368,7 +325,7 @@ func TestDetachedContext(t *testing.T) {
 				assert.Same(t, noRestartCtx, createCtx, "CreateContainer should use the same detached context as SetRestartPolicy")
 				assert.Equal(t, "caller", createCtx.Value(callerKey{}), "the detached context keeps the caller's values")
 				assert.Equal(t, int32(1), client.TestData.CreateContainerCount.Load())
-				assert.Equal(t, int32(1), client.TestData.StartContainerCount.Load())
+				assert.Equal(t, int32(1), client.TestData.StartContainerByIDCount.Load())
 
 				expectedDeadline := time.Now().Add(tc.expectedTimeout)
 				createDeadline, createHasDeadline := createCtx.Deadline()
@@ -416,7 +373,6 @@ func TestDetachedContext(t *testing.T) {
 
 			params := updateParams.Params{
 				Timeout: 0,
-				RunOnce: false,
 			}
 
 			testContainer := client.TestData.Containers[0]
@@ -441,7 +397,7 @@ func TestDetachedContext(t *testing.T) {
 				_, renamed, err = restartStaleContainer(newTestLogger(t),
 					parentCtx,
 					testContainer,
-					"",
+					nil,
 					client,
 					params,
 				)
@@ -461,7 +417,7 @@ func TestDetachedContext(t *testing.T) {
 			assert.Equal(t, int32(2), client.TestData.RenameContainerCount.Load())
 			require.Len(t, client.TestData.RenameTargets, 2)
 			assert.Equal(t, "watchtower", client.TestData.RenameTargets[1])
-			assert.Equal(t, int32(0), client.TestData.StartContainerCount.Load())
+			assert.Equal(t, int32(0), client.TestData.StartContainerByIDCount.Load())
 
 			// Assert that CreateContainer and RenameContainer received distinct contexts.
 			// The first rename (initial handoff) uses the caller context, the second
@@ -513,7 +469,6 @@ func TestDetachedContext(t *testing.T) {
 
 			params := updateParams.Params{
 				Timeout: 0,
-				RunOnce: false,
 			}
 
 			testContainer := client.TestData.Containers[0]
@@ -538,16 +493,16 @@ func TestDetachedContext(t *testing.T) {
 				_, renamed, err = restartStaleContainer(newTestLogger(t),
 					parentCtx,
 					testContainer,
-					"",
+					nil,
 					client,
 					params,
 				)
 			})
 
-			// Wait for StartContainer to be called, indicating the initial rename
-			// and create have completed. Then cancel the parent context.
+			// Wait for the start, which follows the rename and create. Then cancel
+			// the parent context.
 			require.Eventually(t, func() bool {
-				return client.TestData.StartContainerCount.Load() > 0
+				return client.TestData.StartContainerByIDCount.Load() > 0
 			}, 5*time.Second, 10*time.Millisecond)
 
 			parentCancel()
@@ -660,13 +615,12 @@ func TestDetachedContext(t *testing.T) {
 
 					params := updateParams.Params{
 						Timeout: tt.stopTimeout,
-						RunOnce: false,
 					}
 
 					_, _, err := restartStaleContainer(newTestLogger(t),
 						t.Context(),
 						client.TestData.Containers[0],
-						"",
+						nil,
 						client,
 						params,
 					)
@@ -725,7 +679,6 @@ func TestDetachedContext(t *testing.T) {
 
 			params := updateParams.Params{
 				Timeout: 0, // Fallback deadline applied to detached context
-				RunOnce: false,
 			}
 
 			testContainer := client.TestData.Containers[0]
@@ -747,20 +700,19 @@ func TestDetachedContext(t *testing.T) {
 				_, renamed, err = restartStaleContainer(newTestLogger(t),
 					parentCtx,
 					testContainer,
-					"",
+					nil,
 					client,
 					params,
 				)
 			})
 
-			// Wait for StartContainer to be called (which means RenameContainer has completed)
-			// before canceling the parent context. This ensures we cancel at the right moment -
-			// after rename succeeds but during/after start fails.
+			// The test cancels the parent context once the failing start runs,
+			// which follows a successful rename.
 			require.Eventually(t, func() bool {
-				return client.TestData.StartContainerCount.Load() > 0
+				return client.TestData.StartContainerByIDCount.Load() > 0
 			}, 5*time.Second, 10*time.Millisecond)
 
-			// Cancel the parent context after StartContainer has been called.
+			// Cancel the parent context after the start.
 			// The detached context should allow cleanup to proceed even though
 			// the parent context is canceled.
 			parentCancel()
@@ -815,7 +767,6 @@ func TestDetachedContext(t *testing.T) {
 
 			params := updateParams.Params{
 				Timeout: 0, // Fallback deadline applied to detached context
-				RunOnce: false,
 			}
 
 			testContainer := client.TestData.Containers[0]
@@ -825,7 +776,7 @@ func TestDetachedContext(t *testing.T) {
 			_, renamed, err := restartStaleContainer(newTestLogger(t),
 				parentCtx,
 				testContainer,
-				"",
+				nil,
 				client,
 				params,
 			)
@@ -841,11 +792,8 @@ func TestDetachedContext(t *testing.T) {
 		t.Run("restart policy update uses detached context after successful start", func(t *testing.T) {
 			t.Parallel()
 
-			// This test verifies that SetRestartPolicy uses the detached context,
-			// not the parent context. Since StartContainer uses the parent context,
-			// we cannot cancel it before calling restartStaleContainer. Instead, we
-			// verify that SetRestartPolicy is called after a successful start,
-			// demonstrating the detached context is properly created and used.
+			// This test verifies that SetRestartPolicy runs after a successful
+			// start on the detached context that the create also receives.
 
 			// Create a fake client with a Watchtower container that succeeds.
 			client := mockUpdate.CreateFakeClient(
@@ -876,7 +824,6 @@ func TestDetachedContext(t *testing.T) {
 			// Use a timeout of 0 to create a detached context with the fallback deadline.
 			params := updateParams.Params{
 				Timeout: 0,
-				RunOnce: false,
 			}
 
 			testContainer := client.TestData.Containers[0]
@@ -885,7 +832,7 @@ func TestDetachedContext(t *testing.T) {
 			newID, renamed, err := restartStaleContainer(newTestLogger(t),
 				t.Context(),
 				testContainer,
-				"",
+				nil,
 				client,
 				params,
 			)
@@ -895,9 +842,9 @@ func TestDetachedContext(t *testing.T) {
 			assert.True(t, renamed)
 			assert.NotEmpty(t, newID)
 
-			// Verify that both StartContainer and SetRestartPolicy were called.
+			// The restart path started the container and set its restart policy.
 			// SetRestartPolicy uses the detached context for the restart policy update.
-			assert.Equal(t, int32(1), client.TestData.StartContainerCount.Load())
+			assert.Equal(t, int32(1), client.TestData.StartContainerByIDCount.Load())
 			assert.Equal(t, int32(1), client.TestData.SetRestartPolicyCount.Load())
 
 			restartCtx := client.TestData.SetRestartPolicyCtx
@@ -1386,11 +1333,10 @@ func TestRestartContainersInSortedOrderCancelRecovery(t *testing.T) {
 			false,
 		)
 
-		// Pretend the stop phase already removed all three.
-		stopped := map[container.ContainerID]container.ContainerID{
-			containers[0].ID(): "",
-			containers[1].ID(): "",
-			containers[2].ID(): "",
+		// Pretend the stop phase already put all three aside.
+		stepped := map[container.ContainerID]*containerReplacement{}
+		for _, c := range containers {
+			stepped[c.ID()] = &containerReplacement{source: c, aside: selfupdate.ResumeRename(c, c.Name())}
 		}
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -1405,14 +1351,14 @@ func TestRestartContainersInSortedOrderCancelRecovery(t *testing.T) {
 			containers,
 			client,
 			updateParams.Params{Timeout: 0},
-			stopped,
+			stepped,
 			&cleanup,
 			&progress,
 		)
 
 		assert.Empty(t, failed, "stopped containers must still be recreated after cancel")
 		assert.Equal(t, int32(3), client.TestData.CreateContainerCount.Load())
-		assert.Equal(t, int32(3), client.TestData.StartContainerCount.Load())
+		assert.Equal(t, int32(3), client.TestData.StartContainerByIDCount.Load())
 	})
 }
 
@@ -1857,7 +1803,6 @@ func Test_performRollingRestart(t *testing.T) {
 					},
 					StopOrder:   []string{},
 					CreateOrder: []string{},
-					StartOrder:  []string{},
 				},
 				false,
 				false,
@@ -2192,35 +2137,45 @@ func TestRun(t *testing.T) {
 func TestClientErrorsNamedOnce(t *testing.T) {
 	t.Parallel()
 
-	t.Run("stop and remove", func(t *testing.T) {
+	t.Run("stop and rename aside", func(t *testing.T) {
 		t.Parallel()
 
-		for _, text := range []string{
-			"failed to stop container: daemon unavailable",
-			"failed to remove container: daemon unavailable",
-		} {
-			t.Run(text, func(t *testing.T) {
+		for _, step := range []string{"stop", "rename"} {
+			t.Run(step, func(t *testing.T) {
 				t.Parallel()
 
+				text := "failed to " + step + " container: daemon unavailable"
 				clientErr := errors.New(text)
 				source := staleMockContainer()
+				unstarted := mockUpdate.CreateMockContainer("new-app", "/app-replacement", "app:latest", time.Now())
+
 				client := mockRestart.NewMockClient(t)
 				client.EXPECT().SnapshotCopyFiles(mock.Anything, source).Return(nil)
-				client.EXPECT().
-					StopAndRemoveContainer(mock.Anything, source, time.Second).
-					Return(clientErr)
+				expectEarlyCreate(client, source, "new-app")
+
+				if step == "stop" {
+					client.EXPECT().StopContainer(mock.Anything, source, time.Second).Return(clientErr)
+				} else {
+					client.EXPECT().StopContainer(mock.Anything, source, time.Second).Return(nil)
+					client.EXPECT().RenameContainer(mock.Anything, source.ID(), source.ReplacedName()).Return(clientErr)
+				}
+
+				client.EXPECT().GetContainer(mock.Anything, container.ContainerID("new-app")).Return(unstarted, nil)
+				client.EXPECT().StopAndRemoveContainer(mock.Anything, unstarted, mock.Anything).Return(nil)
 				client.EXPECT().DiscardCopyFiles(source.ID())
 
-				stopped, err := stopStaleContainer(
+				r, err := stopStaleContainer(
 					newTestLogger(t),
 					t.Context(),
 					source,
+					nil,
 					client,
 					updateParams.Params{Timeout: time.Second},
+					nil,
 				)
 				require.Same(t, clientErr, err)
 				require.EqualError(t, err, text)
-				assert.False(t, stopped)
+				assert.Nil(t, r)
 			})
 		}
 	})
@@ -2230,13 +2185,15 @@ func TestClientErrorsNamedOnce(t *testing.T) {
 
 		text := "failed to create container: daemon unavailable"
 		clientErr := errors.New(text)
-		source := staleMockContainer()
 		client := mockRestart.NewMockClient(t)
+		r := steppedAside(t, client, "")
 		client.EXPECT().
-			CreateContainer(mock.Anything, source).
+			CreateContainer(mock.Anything, r.source, "app").
 			Return("", clientErr)
+		client.EXPECT().RenameContainer(mock.Anything, r.source.ID(), "app").Return(nil).Once()
+		client.EXPECT().StartContainerByID(mock.Anything, r.source.ID()).Return(nil).Once()
 
-		_, _, err := restartStaleContainer(newTestLogger(t), t.Context(), source, "", client, updateParams.Params{})
+		_, _, err := restartStaleContainer(newTestLogger(t), t.Context(), r.source, r, client, updateParams.Params{})
 		require.Same(t, clientErr, err)
 		require.EqualError(t, err, text)
 	})
@@ -2246,20 +2203,24 @@ func TestClientErrorsNamedOnce(t *testing.T) {
 
 		text := "failed to start container abc123: daemon unavailable"
 		clientErr := errors.New(text)
-		source := staleMockContainer()
 		client := mockRestart.NewMockClient(t)
-		client.EXPECT().
-			CreateContainer(mock.Anything, source).
-			Return(container.ContainerID("abc123"), nil)
-		client.EXPECT().
-			StartContainerByID(mock.Anything, container.ContainerID("abc123")).
-			Return(clientErr)
+		r := steppedAside(t, client, "")
+		failedNew := modelfixture.Container(containerfixture.WithID("abc123"))
+
+		mock.InOrder(
+			client.EXPECT().CreateContainer(mock.Anything, r.source, "app").Return(container.ContainerID("abc123"), nil).Once(),
+			client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID("abc123")).Return(clientErr).Once(),
+			client.EXPECT().GetContainer(mock.Anything, container.ContainerID("abc123")).Return(failedNew, nil).Once(),
+			client.EXPECT().StopAndRemoveContainer(mock.Anything, failedNew, mock.Anything).Return(nil).Once(),
+			client.EXPECT().RenameContainer(mock.Anything, r.source.ID(), "app").Return(nil).Once(),
+			client.EXPECT().StartContainerByID(mock.Anything, r.source.ID()).Return(nil).Once(),
+		)
 
 		_, _, err := restartStaleContainer(
 			newTestLogger(t),
 			t.Context(),
-			source,
-			"",
+			r.source,
+			r,
 			client,
 			updateParams.Params{ReviveStopped: true},
 		)
@@ -2275,10 +2236,10 @@ func TestClientErrorsNamedOnce(t *testing.T) {
 		source := newWatchtowerContainer()
 		client := mockRestart.NewMockClient(t)
 		client.EXPECT().
-			RenameContainer(mock.Anything, source, source.OldWatchtowerName()).
+			RenameContainer(mock.Anything, source.ID(), source.OldWatchtowerName()).
 			Return(clientErr)
 
-		_, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), source, "", client, updateParams.Params{})
+		_, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), source, nil, client, updateParams.Params{})
 		require.Same(t, clientErr, err)
 		require.EqualError(t, err, text)
 		assert.False(t, renamed)
@@ -2299,7 +2260,7 @@ func TestClientErrorsNamedOnce(t *testing.T) {
 			newTestLogger(t),
 			t.Context(),
 			source,
-			"",
+			nil,
 			client,
 			updateParams.Params{EphemeralSelfUpdate: true},
 		)
@@ -2332,12 +2293,12 @@ func TestRestartStaleContainer_AlreadyRenamedStartFails(t *testing.T) {
 	failed := mockUpdate.CreateMockContainer(string(newID), "/watchtower-old-abc123def456", "watchtower:latest", time.Now())
 
 	client := mockRestart.NewMockClient(t)
-	client.EXPECT().CreateContainer(mock.Anything, source).Return(newID, nil).Once()
+	client.EXPECT().CreateContainer(mock.Anything, source, mock.Anything).Return(newID, nil).Once()
 	client.EXPECT().StartContainerByID(mock.Anything, newID).Return(startErr).Once()
 	client.EXPECT().GetContainer(mock.Anything, newID).Return(failed, nil).Once()
 	client.EXPECT().StopAndRemoveContainer(mock.Anything, failed, time.Duration(0)).Return(nil).Once()
 
-	newContainerID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), source, "", client, updateParams.Params{})
+	newContainerID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), source, nil, client, updateParams.Params{})
 	require.Same(t, startErr, err)
 	assert.Empty(t, newContainerID)
 	assert.True(t, renamed, "the source keeps its old name")
@@ -2414,6 +2375,182 @@ func newRebindingContainer(running bool) *container.Container {
 	)
 }
 
+// TestShouldRecreate verifies which containers the restart phase should
+// recreate. A rebound Watchtower container should wait until the container
+// whose network it joins or that it has a legacy link to has restarted,
+// unless that container is not in the restart list, as after Compose
+// recreated it.
+func TestShouldRecreate(t *testing.T) {
+	t.Parallel()
+
+	isWatchtower := containerfixture.WithLabels(map[string]string{labels.Watchtower: "true"})
+	vpn := modelfixture.Container(containerfixture.WithName("/vpn"), containerfixture.WithID("vpn-id"))
+	app := modelfixture.Container(containerfixture.WithName("/app"), containerfixture.WithID("app-id"))
+	watchtower := modelfixture.Container(containerfixture.WithName("/watchtower"),
+		containerfixture.WithID("watchtower-id"), isWatchtower)
+	reboundWatchtower := rebound("watchtower", "vpn", isWatchtower)
+	linkedWatchtower := modelfixture.Container(containerfixture.WithName("/watchtower"),
+		containerfixture.WithID("watchtower-id"), containerfixture.WithLinks([]string{"/vpn:/watchtower/vpn"}), isWatchtower)
+	linkedWatchtower.SetRebinding(true)
+
+	tests := []struct {
+		name       string
+		c          *container.Container
+		wasStopped bool
+		containers []*container.Container
+		restarted  []*container.Container
+		want       bool
+	}{
+		{name: "a stopped container", c: app, wasStopped: true, want: true},
+		{name: "a container that was not stopped", c: app, want: false},
+		{name: "a Watchtower container", c: watchtower, want: true},
+		{
+			name:       "a rebound Watchtower container after the container it joins",
+			c:          reboundWatchtower,
+			containers: []*container.Container{app, vpn, reboundWatchtower},
+			restarted:  []*container.Container{app, vpn},
+			want:       true,
+		},
+		{
+			name:       "a rebound Watchtower container whose network container did not restart",
+			c:          reboundWatchtower,
+			containers: []*container.Container{app, vpn, reboundWatchtower},
+			restarted:  []*container.Container{app},
+			want:       false,
+		},
+		{
+			name:       "a rebound Watchtower container whose link target did not restart",
+			c:          linkedWatchtower,
+			containers: []*container.Container{app, vpn, linkedWatchtower},
+			restarted:  []*container.Container{app},
+			want:       false,
+		},
+		{
+			name:       "a rebound Watchtower container after its link target",
+			c:          linkedWatchtower,
+			containers: []*container.Container{app, vpn, linkedWatchtower},
+			restarted:  []*container.Container{app, vpn},
+			want:       true,
+		},
+		{
+			name:       "a rebound Watchtower container whose network container is not in the list",
+			c:          reboundWatchtower,
+			containers: []*container.Container{app, reboundWatchtower},
+			restarted:  []*container.Container{app},
+			want:       true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, shouldRecreate(tt.c, tt.wasStopped, tt.containers, tt.restarted))
+		})
+	}
+}
+
+// TestReplacementRuns verifies that a container recreated against its network
+// container's replacement after its own replacement failed counts as running,
+// as a replacement that started does, while any other failure and a
+// replacement left stopped do not.
+func TestReplacementRuns(t *testing.T) {
+	t.Parallel()
+
+	running := modelfixture.Container(containerfixture.WithName("/app"),
+		containerfixture.WithContainerState(dockerContainer.State{Running: true}))
+	stopped := modelfixture.Container(containerfixture.WithName("/app"),
+		containerfixture.WithContainerState(dockerContainer.State{Status: "exited"}))
+	failure := errors.New("start failed")
+	reboundErr := fmt.Errorf("%w, and %w", failure, errRebound)
+
+	tests := []struct {
+		name   string
+		c      *container.Container
+		config updateParams.Params
+		err    error
+		want   bool
+	}{
+		{name: "started replacement", c: running, want: true},
+		{name: "replacement left stopped by no-restart", c: running, config: updateParams.Params{NoRestart: true}, want: false},
+		{name: "stopped container", c: stopped, want: false},
+		{name: "failed replacement", c: running, err: failure, want: false},
+		{name: "recreated against the replacement of a container it needs", c: running, err: reboundErr, want: true},
+		{name: "recreated and left stopped", c: stopped, err: reboundErr, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, replacementRuns(tt.c, tt.config, tt.err))
+		})
+	}
+}
+
+// TestReplaceContainer_rebound verifies that a rolling restart waits on the
+// health check of a container recreated against the replacement of the
+// container whose network it joins. The wait matches the one for a
+// replacement that started, and the result still reports the failed update.
+// Watchtower doesn't wait for a recreated container left stopped, and the
+// strict mock fails on any other wait.
+func TestReplaceContainer_rebound(t *testing.T) {
+	t.Parallel()
+
+	startErr := errors.New("start failed")
+
+	for _, running := range []bool{true, false} {
+		t.Run(fmt.Sprintf("running=%t", running), func(t *testing.T) {
+			t.Parallel()
+
+			client := mockRestart.NewMockClient(t)
+			r := steppedAside(t, client, "",
+				containerfixture.WithNetworkMode("container:vpn"),
+				containerfixture.WithContainerState(dockerContainer.State{Running: running}))
+			r.source.SetStale(true)
+
+			vpn := modelfixture.Container(containerfixture.WithName("/vpn"), containerfixture.WithID("vpn-id"))
+			provider := newContainerReplacement(vpn, nil, nil)
+			provider.newID = "new-vpn"
+			r.stepped = map[container.ContainerID]*containerReplacement{vpn.ID(): provider, r.source.ID(): r}
+
+			// A stopped container's replacement never starts. Its create alone
+			// fails it.
+			created, createErr := container.ContainerID("new-app"), error(nil)
+			if !running {
+				created, createErr = "", errors.New("create failed")
+			}
+
+			calls := []*mock.Call{client.EXPECT().CreateContainer(liveContext, r.source, "app").Return(created, createErr).Once()}
+			if running {
+				calls = append(calls, client.EXPECT().StartContainerByID(liveContext, container.ContainerID("new-app")).Return(startErr).Once())
+				calls = append(calls, expectReplacementRemoved(client, "new-app")...)
+			}
+
+			calls = append(calls,
+				client.EXPECT().SnapshotCopyFiles(liveContext, r.source).Return(nil).Once(),
+				client.EXPECT().CreateContainer(liveContext, r.source, "app").Return("rebound-app", nil).Once(),
+			)
+			if running {
+				calls = append(calls,
+					client.EXPECT().StartContainerByID(liveContext, container.ContainerID("rebound-app")).Return(nil).Once(),
+					client.EXPECT().WaitForContainerHealthy(mock.Anything, container.ContainerID("rebound-app"), mock.Anything).
+						Return(nil).Once(),
+				)
+			}
+
+			mock.InOrder(calls...)
+
+			var images []cleanup.RemovedImageInfo
+
+			err := replaceContainer(newTestLogger(t), t.Context(), r.source, r, client, updateParams.Params{}, &images, nil)
+
+			require.ErrorIs(t, err, errRebound)
+			assert.Empty(t, images)
+		})
+	}
+}
+
 // rebound returns a rebound container named name, with the ID name-id, that
 // joins the network namespace of the container named provider.
 func rebound(name, provider string, updates ...containerfixture.Update) *container.Container {
@@ -2427,54 +2564,88 @@ func rebound(name, provider string, updates ...containerfixture.Update) *contain
 	return c
 }
 
-// TestStopStaleContainer_rebinding verifies that a rebound container is
-// stopped and removed without its pre-update command, because it is not
-// updated. The strict mock fails on any command execution.
+// TestStopStaleContainer_rebinding verifies that a rebound container stops
+// and steps aside without its pre-update command, because Watchtower does not
+// update it. Its replacement waits for the container it joins. The strict mock
+// fails on any command execution or create.
 func TestStopStaleContainer_rebinding(t *testing.T) {
 	t.Parallel()
+
+	vpn := modelfixture.Container(containerfixture.WithName("/vpn"), containerfixture.WithID("vpn-id"))
+	vpn.SetStale(true)
 
 	c := newRebindingContainer(true)
 	client := mockRestart.NewMockClient(t)
 	client.EXPECT().SnapshotCopyFiles(mock.Anything, c).Return(nil).Once()
-	client.EXPECT().StopAndRemoveContainer(mock.Anything, c, mock.Anything).Return(nil).Once()
+	expectStepAside(client, c)
 
-	stopped, err := stopStaleContainer(newTestLogger(t), t.Context(), c, client, updateParams.Params{LifecycleHooks: true})
+	r, err := stopStaleContainer(newTestLogger(t), t.Context(), c, []*container.Container{vpn, c}, client,
+		updateParams.Params{LifecycleHooks: true}, nil)
 	require.NoError(t, err)
-	assert.True(t, stopped)
+	require.NotNil(t, r)
+	assert.Empty(t, r.newID)
 }
 
-// TestRestartStaleContainer_rebinding verifies that a rebound container is
-// recreated in the state it was in, without its post-update command.
-func TestRestartStaleContainer_rebinding(t *testing.T) {
+// TestRestartStaleContainer_revive verifies that revive-stopped starts a
+// stopped container that has an update of its own and leaves a container
+// recreated because of another container in its previous state. The strict
+// mock fails on an unexpected start or post-update command lookup.
+func TestRestartStaleContainer_revive(t *testing.T) {
 	t.Parallel()
 
 	params := updateParams.Params{LifecycleHooks: true, ReviveStopped: true}
 
-	t.Run("running container starts again", func(t *testing.T) {
-		t.Parallel()
+	model := func(running bool, update func(*container.Container)) func() *container.Container {
+		return func() *container.Container {
+			c := modelfixture.Container(
+				containerfixture.WithName("/app"),
+				containerfixture.WithID("app-id"),
+				containerfixture.WithContainerState(dockerContainer.State{Running: running}),
+			)
+			update(c)
 
-		c := newRebindingContainer(true)
-		client := mockRestart.NewMockClient(t)
-		client.EXPECT().CreateContainer(mock.Anything, c).Return(container.ContainerID("new-id"), nil).Once()
-		client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID("new-id")).Return(nil).Once()
+			return c
+		}
+	}
+	linked := func(c *container.Container) { c.SetLinkedToRestarting(true) }
+	stale := func(c *container.Container) { c.SetStale(true) }
 
-		newID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), c, "", client, params)
-		require.NoError(t, err)
-		assert.False(t, renamed)
-		assert.Equal(t, container.ContainerID("new-id"), newID)
-	})
+	tests := []struct {
+		name      string
+		c         func() *container.Container
+		wantStart bool
+	}{
+		{name: "running rebound container starts again", c: func() *container.Container { return newRebindingContainer(true) }, wantStart: true},
+		{name: "stopped rebound container stays stopped", c: func() *container.Container { return newRebindingContainer(false) }},
+		{name: "running linked restart starts again", c: model(true, linked), wantStart: true},
+		{name: "stopped linked restart stays stopped", c: model(false, linked)},
+		{name: "stopped updated container starts", c: model(false, stale), wantStart: true},
+	}
 
-	t.Run("stopped container stays stopped with revive-stopped", func(t *testing.T) {
-		t.Parallel()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-		c := newRebindingContainer(false)
-		client := mockRestart.NewMockClient(t)
-		client.EXPECT().CreateContainer(mock.Anything, c).Return(container.ContainerID("new-id"), nil).Once()
+			c := tt.c()
+			r := &containerReplacement{source: c, aside: selfupdate.ResumeRename(c, c.Name())}
+			client := mockRestart.NewMockClient(t)
+			client.EXPECT().CreateContainer(mock.Anything, c, c.Name()).Return(container.ContainerID("new-id"), nil).Once()
 
-		newID, _, err := restartStaleContainer(newTestLogger(t), t.Context(), c, "", client, params)
-		require.NoError(t, err)
-		assert.Equal(t, container.ContainerID("new-id"), newID)
-	})
+			if tt.wantStart {
+				client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID("new-id")).Return(nil).Once()
+			}
+
+			if tt.wantStart && !c.IsRebinding() {
+				client.EXPECT().GetContainer(mock.Anything, container.ContainerID("new-id")).
+					Return(modelfixture.Container(containerfixture.WithID("new-id")), nil).Once()
+			}
+
+			newID, renamed, err := restartStaleContainer(newTestLogger(t), t.Context(), c, r, client, params)
+			require.NoError(t, err)
+			assert.False(t, renamed)
+			assert.Equal(t, container.ContainerID("new-id"), newID)
+		})
+	}
 }
 
 // TestRecordRestartOutcomes_rebinding verifies that a failed rebind is

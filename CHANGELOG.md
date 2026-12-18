@@ -8,6 +8,235 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Breaking:** Generate the OpenAPI document from handler types by @nicholas-fedor in [#4397](https://github.com/nicholas-fedor/watchtower/pull/4397)
+- List the containers each scan changed in the update history by @nicholas-fedor in [#4395](https://github.com/nicholas-fedor/watchtower/pull/4395)
+- Add a label to clean up one container's old image by @nicholas-fedor in [#4390](https://github.com/nicholas-fedor/watchtower/pull/4390)
+- Count the containers with an update available by @nicholas-fedor in [#4386](https://github.com/nicholas-fedor/watchtower/pull/4386)
+- Let containers follow their own update schedule by @nicholas-fedor in [#4384](https://github.com/nicholas-fedor/watchtower/pull/4384)
+- Update containers when they first start by @nicholas-fedor in [#4378](https://github.com/nicholas-fedor/watchtower/pull/4378)
+
+### Chores
+
+- Update golang.org/x/exp digest to e646087 by @renovate[bot] in [#4398](https://github.com/nicholas-fedor/watchtower/pull/4398)
+- Update golang:1.27.5-alpine docker digest to 8a75a68 by @renovate[bot] in [#4393](https://github.com/nicholas-fedor/watchtower/pull/4393)
+- Update module github.com/grpc-ecosystem/grpc-gateway/v2 to v2.35.0 by @renovate[bot] in [#4389](https://github.com/nicholas-fedor/watchtower/pull/4389)
+- Update module github.com/gofiber/contrib/v3/zerolog to v1.1.16 by @renovate[bot] in [#4388](https://github.com/nicholas-fedor/watchtower/pull/4388)
+- Update module github.com/go-git/go-git/v5 to v5.19.5 by @renovate[bot] in [#4381](https://github.com/nicholas-fedor/watchtower/pull/4381)
+- Update golang.org/x/exp digest to b7a3c82 by @renovate[bot] in [#4380](https://github.com/nicholas-fedor/watchtower/pull/4380)
+- Update golang:1.27.5-alpine docker digest to 5f45016 by @renovate[bot] in [#4379](https://github.com/nicholas-fedor/watchtower/pull/4379)
+- Update module github.com/huandu/xstrings to v1.6.12 by @renovate[bot] in [#4376](https://github.com/nicholas-fedor/watchtower/pull/4376)
+- Update module github.com/gofiber/schema to v1.11.3 by @renovate[bot] in [#4375](https://github.com/nicholas-fedor/watchtower/pull/4375)
+
+## [1.25.1] - 2026-12-16
+
+### Fixed
+
+- Report a reference without a registry host from the address lookup by @nicholas-fedor in [#4366](https://github.com/nicholas-fedor/watchtower/pull/4366)
+- Start the image age lookup through the digest lookup by @nicholas-fedor in [#4359](https://github.com/nicholas-fedor/watchtower/pull/4359)
+- Send manifest requests to a challenge's redirect origin by @nicholas-fedor in [#4357](https://github.com/nicholas-fedor/watchtower/pull/4357)
+- Keep an http mirror's scheme after a same-host challenge redirect by @nicholas-fedor in [#4350](https://github.com/nicholas-fedor/watchtower/pull/4350)
+- Retry a redirected HEAD manifest request on the registry's host by @nicholas-fedor in [#4343](https://github.com/nicholas-fedor/watchtower/pull/4343)
+- Treat images a registry never served as local builds by @nicholas-fedor in [#4340](https://github.com/nicholas-fedor/watchtower/pull/4340)
+- Keep the container's user when a lifecycle hook sets only a GID by @nicholas-fedor in [#4335](https://github.com/nicholas-fedor/watchtower/pull/4335)
+- Release stalled and discarded event streams with Fiber v3.8.0 by @nicholas-fedor in [#4329](https://github.com/nicholas-fedor/watchtower/pull/4329)
+- Keep image info for containers whose image was rebuilt by @nicholas-fedor in [#4326](https://github.com/nicholas-fedor/watchtower/pull/4326)
+- Report a denied pull instead of treating the image as current by @nicholas-fedor in [#4302](https://github.com/nicholas-fedor/watchtower/pull/4302)
+- Stop deploying a locally moved tag after a digest match by @nicholas-fedor in [#4297](https://github.com/nicholas-fedor/watchtower/pull/4297)
+- Decide an image's source before comparing digests by @nicholas-fedor in [#4283](https://github.com/nicholas-fedor/watchtower/pull/4283)
+- Escape provider API paths and resolve golangci-lint 2.16 findings by @nicholas-fedor in [#4270](https://github.com/nicholas-fedor/watchtower/pull/4270)
+- Rebind dependents of containers a compose apply replaced by @nicholas-fedor in [#4256](https://github.com/nicholas-fedor/watchtower/pull/4256)
+- Parse legacy links in one place by @nicholas-fedor in [#4247](https://github.com/nicholas-fedor/watchtower/pull/4247)
+
+### Changed
+
+- Pass a per-scan registry session to registry checks by @nicholas-fedor in [#4369](https://github.com/nicholas-fedor/watchtower/pull/4369)
+- Replace joiner terminology with join and dependent wording by @nicholas-fedor in [#4265](https://github.com/nicholas-fedor/watchtower/pull/4265)
+
+### Continuous Integration
+
+- Run the prose lint only for Markdown that Vale checks by @nicholas-fedor in [#4373](https://github.com/nicholas-fedor/watchtower/pull/4373)
+
+### Chores
+
+- Update golang:1.27.5-alpine docker digest to cf40e1b by @renovate[bot] in [#4372](https://github.com/nicholas-fedor/watchtower/pull/4372)
+- Update alpine:3.25.1 docker digest to deacde4 by @renovate[bot] in [#4371](https://github.com/nicholas-fedor/watchtower/pull/4371)
+- Update module github.com/go-openapi/go-yaml to v0.0.7 by @renovate[bot] in [#4365](https://github.com/nicholas-fedor/watchtower/pull/4365)
+- Update golang:1.27.5-alpine docker digest to e721a25 by @renovate[bot] in [#4364](https://github.com/nicholas-fedor/watchtower/pull/4364)
+- Update alpine docker tag to v3.25.1 by @renovate[bot] in [#4361](https://github.com/nicholas-fedor/watchtower/pull/4361)
+- Update github.com/planetscale/vtprotobuf digest to fc08dde by @renovate[bot] in [#4360](https://github.com/nicholas-fedor/watchtower/pull/4360)
+- Update module golang.org/x/crypto to v0.62.0 by @renovate[bot] in [#4355](https://github.com/nicholas-fedor/watchtower/pull/4355)
+- Update module github.com/stretchr/objx to v0.9.0 by @renovate[bot] in [#4353](https://github.com/nicholas-fedor/watchtower/pull/4353)
+- Update module github.com/nicholas-fedor/shoutrrr to v0.27.0 by @renovate[bot] in [#4352](https://github.com/nicholas-fedor/watchtower/pull/4352)
+- Update go-openapi packages by @renovate[bot] in [#4347](https://github.com/nicholas-fedor/watchtower/pull/4347)
+- Update module github.com/huandu/xstrings to v1.6.11 by @renovate[bot] in [#4348](https://github.com/nicholas-fedor/watchtower/pull/4348)
+- Update nicholas-fedor/govulncheck-action action to v1.1.3 by @renovate[bot] in [#4345](https://github.com/nicholas-fedor/watchtower/pull/4345)
+- Update module github.com/go-openapi/go-yaml to v0.0.6 by @renovate[bot] in [#4341](https://github.com/nicholas-fedor/watchtower/pull/4341)
+- Update github/codeql-action action to v4.39.7 by @renovate[bot] in [#4338](https://github.com/nicholas-fedor/watchtower/pull/4338)
+- Update golang.org/x/exp digest to c46b427 by @renovate[bot] in [#4337](https://github.com/nicholas-fedor/watchtower/pull/4337)
+- Update google.golang.org/genproto/googleapis/rpc digest to 5f09e1c by @renovate[bot] in [#4331](https://github.com/nicholas-fedor/watchtower/pull/4331)
+- Update google.golang.org/genproto/googleapis/api digest to 5f09e1c by @renovate[bot] in [#4330](https://github.com/nicholas-fedor/watchtower/pull/4330)
+- Update peter-evans/create-pull-request action to v8.1.4 by @renovate[bot] in [#4327](https://github.com/nicholas-fedor/watchtower/pull/4327)
+- Update module github.com/klauspost/compress to v1.21.0 by @renovate[bot] in [#4324](https://github.com/nicholas-fedor/watchtower/pull/4324)
+- Update module github.com/huandu/xstrings to v1.6.10 by @renovate[bot] in [#4320](https://github.com/nicholas-fedor/watchtower/pull/4320)
+- Update module github.com/valyala/fasthttp to v1.83.0 by @renovate[bot] in [#4321](https://github.com/nicholas-fedor/watchtower/pull/4321)
+- Update go-openapi packages by @renovate[bot] in [#4318](https://github.com/nicholas-fedor/watchtower/pull/4318)
+- Update vale-cli/vale-action action to v3.0.1 by @renovate[bot] in [#4316](https://github.com/nicholas-fedor/watchtower/pull/4316)
+- Update module github.com/go-openapi/jsonreference to v1.0.4 by @renovate[bot] in [#4314](https://github.com/nicholas-fedor/watchtower/pull/4314)
+- Update golang.org/x/exp digest to 2c960c7 by @renovate[bot] in [#4311](https://github.com/nicholas-fedor/watchtower/pull/4311)
+- Update golang:alpine3.24 docker digest to 73ccbb5 by @renovate[bot] in [#4308](https://github.com/nicholas-fedor/watchtower/pull/4308)
+- Update module google.golang.org/grpc to v1.86.0 by @renovate[bot] in [#4305](https://github.com/nicholas-fedor/watchtower/pull/4305)
+- Update module github.com/moby/sys/sequential to v0.8.0 by @renovate[bot] in [#4304](https://github.com/nicholas-fedor/watchtower/pull/4304)
+- Update module github.com/mattn/go-runewidth to v0.0.33 by @renovate[bot] in [#4312](https://github.com/nicholas-fedor/watchtower/pull/4312)
+- Update golang:1.27.5-alpine docker digest to 116c17d by @renovate[bot] in [#4307](https://github.com/nicholas-fedor/watchtower/pull/4307)
+- Update github.com/tonistiigi/fsutil digest to 5fbfb20 by @renovate[bot] in [#4288](https://github.com/nicholas-fedor/watchtower/pull/4288)
+- Update module github.com/moby/moby/client to v0.6.4 by @renovate[bot] in [#4299](https://github.com/nicholas-fedor/watchtower/pull/4299)
+- Update module github.com/moby/sys/symlink to v0.3.1 by @renovate[bot] in [#4300](https://github.com/nicholas-fedor/watchtower/pull/4300)
+- Update module github.com/jedib0t/go-pretty/v6 to v6.9.6 by @renovate[bot] in [#4294](https://github.com/nicholas-fedor/watchtower/pull/4294)
+- Update module github.com/moby/moby/api to v1.57.1 by @renovate[bot] in [#4295](https://github.com/nicholas-fedor/watchtower/pull/4295)
+- Update module github.com/gofiber/contrib/v3/swaggo to v1.0.21 by @renovate[bot] in [#4291](https://github.com/nicholas-fedor/watchtower/pull/4291)
+- Update module github.com/gofiber/contrib/v3/zerolog to v1.1.15 by @renovate[bot] in [#4292](https://github.com/nicholas-fedor/watchtower/pull/4292)
+- Update module github.com/docker/cli to v29.10.2+incompatible by @renovate[bot] in [#4289](https://github.com/nicholas-fedor/watchtower/pull/4289)
+- Update module github.com/moby/buildkit to v0.35.2 by @renovate[bot] in [#4286](https://github.com/nicholas-fedor/watchtower/pull/4286)
+- Update golang.org/x/exp digest to b1bff2a by @renovate[bot] in [#4285](https://github.com/nicholas-fedor/watchtower/pull/4285)
+- Update module golang.org/x/tools to v0.54.0 by @renovate[bot] in [#4281](https://github.com/nicholas-fedor/watchtower/pull/4281)
+- Update module golang.org/x/text to v0.45.0 by @renovate[bot] in [#4280](https://github.com/nicholas-fedor/watchtower/pull/4280)
+- Update module go.opentelemetry.io/proto/slim/otlp to v1.12.0 by @renovate[bot] in [#4277](https://github.com/nicholas-fedor/watchtower/pull/4277)
+- Update module go.opentelemetry.io/proto/otlp to v1.12.0 by @renovate[bot] in [#4276](https://github.com/nicholas-fedor/watchtower/pull/4276)
+- Update module google.golang.org/grpc to v1.85.1 by @renovate[bot] in [#4273](https://github.com/nicholas-fedor/watchtower/pull/4273)
+- Update module github.com/docker/secrets-engine/client to v1.1.1 by @renovate[bot] in [#4272](https://github.com/nicholas-fedor/watchtower/pull/4272)
+- Update module github.com/docker/docker-credential-helpers to v0.9.14 by @renovate[bot] in [#4268](https://github.com/nicholas-fedor/watchtower/pull/4268)
+- Update golang.org/x/tools digest to 840f0b1 by @renovate[bot] in [#4267](https://github.com/nicholas-fedor/watchtower/pull/4267)
+- Update golang.org/x/tools digest to 5c81fd6 by @renovate[bot] in [#4262](https://github.com/nicholas-fedor/watchtower/pull/4262)
+- Update github/codeql-action action to v4.39.6 by @renovate[bot] in [#4263](https://github.com/nicholas-fedor/watchtower/pull/4263)
+- Update module github.com/mattn/go-runewidth to v0.0.32 by @renovate[bot] in [#4259](https://github.com/nicholas-fedor/watchtower/pull/4259)
+- Update dependency python to v3.15.3 by @renovate[bot] in [#4257](https://github.com/nicholas-fedor/watchtower/pull/4257)
+- Update module github.com/gofiber/schema to v1.11.2 by @renovate[bot] in [#4252](https://github.com/nicholas-fedor/watchtower/pull/4252)
+- Update module golang.org/x/net to v0.64.0 by @renovate[bot] in [#4253](https://github.com/nicholas-fedor/watchtower/pull/4253)
+- Update golang.org/x/tools digest to d481a7d by @renovate[bot] in [#4250](https://github.com/nicholas-fedor/watchtower/pull/4250)
+- Update golang:alpine3.24 docker digest to f1ef89a by @renovate[bot] in [#4249](https://github.com/nicholas-fedor/watchtower/pull/4249)
+
+## [1.25.0] - 2026-12-08
+
+### Added
+
+- Allow rolling restarts with legacy-link dependents by @nicholas-fedor in [#4214](https://github.com/nicholas-fedor/watchtower/pull/4214)
+- Allow rolling restarts with containers that join another container's network by @nicholas-fedor in [#4156](https://github.com/nicholas-fedor/watchtower/pull/4156)
+- Skip report notifications for unchanged sessions by @nicholas-fedor in [#4135](https://github.com/nicholas-fedor/watchtower/pull/4135)
+
+### Fixed
+
+- Join every watchtower network in the ephemeral orchestrator by @nicholas-fedor in [#4236](https://github.com/nicholas-fedor/watchtower/pull/4236)
+- Give the ephemeral orchestrator the old container's network settings by @nicholas-fedor in [#4232](https://github.com/nicholas-fedor/watchtower/pull/4232)
+- Pass log settings to the ephemeral orchestrator by @nicholas-fedor in [#4228](https://github.com/nicholas-fedor/watchtower/pull/4228)
+- Forward mounted sockets to the ephemeral orchestrator by @nicholas-fedor in [#4226](https://github.com/nicholas-fedor/watchtower/pull/4226)
+- Pass the Docker connection to the ephemeral orchestrator by @nicholas-fedor in [#4222](https://github.com/nicholas-fedor/watchtower/pull/4222)
+- Pass client options to the ephemeral orchestrator by @nicholas-fedor in [#4220](https://github.com/nicholas-fedor/watchtower/pull/4220)
+- Finish the daemon-wait notice before the wait returns by @nicholas-fedor in [#4218](https://github.com/nicholas-fedor/watchtower/pull/4218)
+- Resolve host config dependencies by exact name or ID by @nicholas-fedor in [#4216](https://github.com/nicholas-fedor/watchtower/pull/4216)
+- Keep legacy link names as Docker stores them by @nicholas-fedor in [#4212](https://github.com/nicholas-fedor/watchtower/pull/4212)
+- Rebind legacy-link dependents of recreated containers by @nicholas-fedor in [#4205](https://github.com/nicholas-fedor/watchtower/pull/4205)
+- Restore link dependents against a replaced target by @nicholas-fedor in [#4194](https://github.com/nicholas-fedor/watchtower/pull/4194)
+- Look up a replaced container's name exactly by @nicholas-fedor in [#4192](https://github.com/nicholas-fedor/watchtower/pull/4192)
+- Never force a removal during interrupted-update recovery by @nicholas-fedor in [#4190](https://github.com/nicholas-fedor/watchtower/pull/4190)
+- Identify Watchtower in a nested network namespace by @nicholas-fedor in [#4188](https://github.com/nicholas-fedor/watchtower/pull/4188)
+- Recreate a failed joiner against its network container's replacement by @nicholas-fedor in [#4183](https://github.com/nicholas-fedor/watchtower/pull/4183)
+- Create replacements before removing containers by @nicholas-fedor in [#4180](https://github.com/nicholas-fedor/watchtower/pull/4180)
+- Replace an autoremove watchtower without renaming it by @nicholas-fedor in [#4170](https://github.com/nicholas-fedor/watchtower/pull/4170)
+- Leave stopped dependents stopped with revive-stopped by @nicholas-fedor in [#4160](https://github.com/nicholas-fedor/watchtower/pull/4160)
+- Skip update checks of other watchtower instances by @nicholas-fedor in [#4151](https://github.com/nicholas-fedor/watchtower/pull/4151)
+- Stop logging run-once self-update skips for other instances by @nicholas-fedor in [#4149](https://github.com/nicholas-fedor/watchtower/pull/4149)
+- Release stalled event writes when shutdown ends the stream by @nicholas-fedor in [#4145](https://github.com/nicholas-fedor/watchtower/pull/4145)
+- Keep run-once sessions from recreating their own container by @nicholas-fedor in [#4142](https://github.com/nicholas-fedor/watchtower/pull/4142)
+- List labeled containers Podman is still stopping by @nicholas-fedor in [#4125](https://github.com/nicholas-fedor/watchtower/pull/4125)
+- Rebind a joiner Podman is still stopping by @nicholas-fedor in [#4122](https://github.com/nicholas-fedor/watchtower/pull/4122)
+- Recover containers an interrupted update left renamed by @nicholas-fedor in [#4107](https://github.com/nicholas-fedor/watchtower/pull/4107)
+- Count a removal the daemon finishes after a failed call by @nicholas-fedor in [#4102](https://github.com/nicholas-fedor/watchtower/pull/4102)
+- Wait for Docker to remove AutoRemove containers by @nicholas-fedor in [#4100](https://github.com/nicholas-fedor/watchtower/pull/4100)
+- Remove kept volumes with remove-volumes by @nicholas-fedor in [#4097](https://github.com/nicholas-fedor/watchtower/pull/4097)
+- Keep the image and anonymous volumes of linked restarts by @nicholas-fedor in [#4095](https://github.com/nicholas-fedor/watchtower/pull/4095)
+- Self-update watchtower behind a recreated container by @nicholas-fedor in [#4092](https://github.com/nicholas-fedor/watchtower/pull/4092)
+- Keep containers in place for dependents that are not recreated by @nicholas-fedor in [#4077](https://github.com/nicholas-fedor/watchtower/pull/4077)
+- Rebuild existing images in git-monitored compose applies by @nicholas-fedor in [#4071](https://github.com/nicholas-fedor/watchtower/pull/4071)
+
+### Changed
+
+- Start the new watchtower container after creating it by @nicholas-fedor in [#4163](https://github.com/nicholas-fedor/watchtower/pull/4163)
+
+### Documentation
+
+- Document the built-in templates and the json report by @nicholas-fedor in [#4139](https://github.com/nicholas-fedor/watchtower/pull/4139)
+- Remove the "How It Works" section by @nicholas-fedor in [#4081](https://github.com/nicholas-fedor/watchtower/pull/4081)
+
+### Tests
+
+- Give the held-container test fresh IDs on every run by @nicholas-fedor in [#4128](https://github.com/nicholas-fedor/watchtower/pull/4128)
+
+### Continuous Integration
+
+- Check prose in the docs and Go comments with Vale by @nicholas-fedor in [#4085](https://github.com/nicholas-fedor/watchtower/pull/4085)
+
+### Chores
+
+- Update go to 1.27.5 by @nicholas-fedor in [#4243](https://github.com/nicholas-fedor/watchtower/pull/4243)
+- Update google.golang.org/genproto/googleapis/rpc digest to ec42e8b by @renovate[bot] in [#4241](https://github.com/nicholas-fedor/watchtower/pull/4241)
+- Update golang:alpine3.24 docker digest to b0372d0 by @renovate[bot] in [#4239](https://github.com/nicholas-fedor/watchtower/pull/4239)
+- Update google.golang.org/genproto/googleapis/api digest to ec42e8b by @renovate[bot] in [#4235](https://github.com/nicholas-fedor/watchtower/pull/4235)
+- Update golang.org/x/tools digest to 418a2c6 by @renovate[bot] in [#4234](https://github.com/nicholas-fedor/watchtower/pull/4234)
+- Update module github.com/huandu/xstrings to v1.6.8 by @renovate[bot] in [#4230](https://github.com/nicholas-fedor/watchtower/pull/4230)
+- Update module github.com/valyala/fasthttp to v1.82.0 by @renovate[bot] in [#4224](https://github.com/nicholas-fedor/watchtower/pull/4224)
+- Update module github.com/nicholas-fedor/shoutrrr to v0.26.0 by @renovate[bot] in [#4210](https://github.com/nicholas-fedor/watchtower/pull/4210)
+- Update golang.org/x/tools digest to 7ff1400 by @renovate[bot] in [#4206](https://github.com/nicholas-fedor/watchtower/pull/4206)
+- Update module github.com/go-openapi/jsonpointer to v1.0.4 by @renovate[bot] in [#4204](https://github.com/nicholas-fedor/watchtower/pull/4204)
+- Update golang.org/x/tools digest to 48b3d13 by @renovate[bot] in [#4203](https://github.com/nicholas-fedor/watchtower/pull/4203)
+- Update module github.com/jedib0t/go-pretty/v6 to v6.9.5 by @renovate[bot] in [#4199](https://github.com/nicholas-fedor/watchtower/pull/4199)
+- Update golang.org/x/tools digest to ff760d9 by @renovate[bot] in [#4197](https://github.com/nicholas-fedor/watchtower/pull/4197)
+- Update golang.org/x/exp digest to 7640f1e by @renovate[bot] in [#4196](https://github.com/nicholas-fedor/watchtower/pull/4196)
+- Update opentelemetry-go-contrib monorepo to v0.73.0 by @renovate[bot] in [#4186](https://github.com/nicholas-fedor/watchtower/pull/4186)
+- Update golang.org/x/tools digest to 6342a7e by @renovate[bot] in [#4185](https://github.com/nicholas-fedor/watchtower/pull/4185)
+- Update module golang.org/x/crypto to v0.60.0 by @renovate[bot] in [#4179](https://github.com/nicholas-fedor/watchtower/pull/4179)
+- Update golang.org/x/tools digest to 31a69d9 by @renovate[bot] in [#4177](https://github.com/nicholas-fedor/watchtower/pull/4177)
+- Update golang.org/x/exp digest to 32bfc67 by @renovate[bot] in [#4176](https://github.com/nicholas-fedor/watchtower/pull/4176)
+- Update module github.com/docker/secrets-engine/client to v1.1.0 by @renovate[bot] in [#4173](https://github.com/nicholas-fedor/watchtower/pull/4173)
+- Update module github.com/gofiber/contrib/v3/zerolog to v1.1.14 by @renovate[bot] in [#4172](https://github.com/nicholas-fedor/watchtower/pull/4172)
+- Update module github.com/gofiber/contrib/v3/swaggo to v1.0.20 by @renovate[bot] in [#4169](https://github.com/nicholas-fedor/watchtower/pull/4169)
+- Update alpine:3.25.0 docker digest to 6944791 by @renovate[bot] in [#4168](https://github.com/nicholas-fedor/watchtower/pull/4168)
+- Update alpine docker tag to v3.25.0 by @renovate[bot] in [#4165](https://github.com/nicholas-fedor/watchtower/pull/4165)
+- Update opentelemetry-go monorepo to v1.48.0 by @renovate[bot] in [#4162](https://github.com/nicholas-fedor/watchtower/pull/4162)
+- Update golang.org/x/tools digest to 152e83c by @renovate[bot] in [#4158](https://github.com/nicholas-fedor/watchtower/pull/4158)
+- Update golang.org/x/tools digest to 698e01e by @renovate[bot] in [#4154](https://github.com/nicholas-fedor/watchtower/pull/4154)
+- Update module github.com/containerd/containerd/v2 to v2.4.3 by @renovate[bot] in [#4148](https://github.com/nicholas-fedor/watchtower/pull/4148)
+- Update golang.org/x/tools digest to 81fb305 by @renovate[bot] in [#4144](https://github.com/nicholas-fedor/watchtower/pull/4144)
+- Update google.golang.org/genproto/googleapis/api digest to 22e8acf by @renovate[bot] in [#4133](https://github.com/nicholas-fedor/watchtower/pull/4133)
+- Update golang.org/x/tools digest to 34ba402 by @renovate[bot] in [#4132](https://github.com/nicholas-fedor/watchtower/pull/4132)
+- Update google.golang.org/genproto/googleapis/rpc digest to 22e8acf by @renovate[bot] in [#4137](https://github.com/nicholas-fedor/watchtower/pull/4137)
+- Update step-security/harden-runner action to v2.24.0 by @renovate[bot] in [#4138](https://github.com/nicholas-fedor/watchtower/pull/4138)
+- Update golang.org/x/tools digest to b983506 by @renovate[bot] in [#4126](https://github.com/nicholas-fedor/watchtower/pull/4126)
+- Update module github.com/huandu/xstrings to v1.6.7 by @renovate[bot] in [#4121](https://github.com/nicholas-fedor/watchtower/pull/4121)
+- Update module github.com/jedib0t/go-pretty/v6 to v6.9.4 by @renovate[bot] in [#4117](https://github.com/nicholas-fedor/watchtower/pull/4117)
+- Update golang.org/x/tools digest to fce5f98 by @renovate[bot] in [#4118](https://github.com/nicholas-fedor/watchtower/pull/4118)
+- Update module github.com/go-git/go-git/v5 to v5.19.4 by @renovate[bot] in [#4116](https://github.com/nicholas-fedor/watchtower/pull/4116)
+- Update go-openapi packages by @renovate[bot] in [#4114](https://github.com/nicholas-fedor/watchtower/pull/4114)
+- Update google.golang.org/genproto/googleapis/rpc digest to 28d205f by @renovate[bot] in [#4113](https://github.com/nicholas-fedor/watchtower/pull/4113)
+- Update google.golang.org/genproto/googleapis/api digest to 28d205f by @renovate[bot] in [#4110](https://github.com/nicholas-fedor/watchtower/pull/4110)
+- Update golang.org/x/tools digest to ec339ac by @renovate[bot] in [#4109](https://github.com/nicholas-fedor/watchtower/pull/4109)
+- Update golang.org/x/tools digest to 52d7481 by @renovate[bot] in [#4105](https://github.com/nicholas-fedor/watchtower/pull/4105)
+- Update golang.org/x/exp digest to 7693177 by @renovate[bot] in [#4104](https://github.com/nicholas-fedor/watchtower/pull/4104)
+- Update golang.org/x/exp digest to 3a02d0e by @renovate[bot] in [#4098](https://github.com/nicholas-fedor/watchtower/pull/4098)
+- Update golang.org/x/tools digest to ddc11b0 by @renovate[bot] in [#4089](https://github.com/nicholas-fedor/watchtower/pull/4089)
+- Tune Vale for the project's comment and docs conventions by @nicholas-fedor in [#4090](https://github.com/nicholas-fedor/watchtower/pull/4090)
+- Update golang.org/x/tools digest to 1b5121d by @renovate[bot] in [#4079](https://github.com/nicholas-fedor/watchtower/pull/4079)
+- Update google.golang.org/genproto/googleapis/rpc digest to 828f6ef by @renovate[bot] in [#4083](https://github.com/nicholas-fedor/watchtower/pull/4083)
+- Update module github.com/gofiber/schema to v1.11.1 by @renovate[bot] in [#4084](https://github.com/nicholas-fedor/watchtower/pull/4084)
+- Update google.golang.org/genproto/googleapis/api digest to 828f6ef by @renovate[bot] in [#4080](https://github.com/nicholas-fedor/watchtower/pull/4080)
+- Update module github.com/golang-jwt/jwt/v5 to v5.4.0 by @renovate[bot] in [#4074](https://github.com/nicholas-fedor/watchtower/pull/4074)
+- Update module github.com/gofiber/schema to v1.11.0 by @renovate[bot] in [#4073](https://github.com/nicholas-fedor/watchtower/pull/4073)
+- Update module github.com/gofiber/utils/v2 to v2.6.6 by @renovate[bot] in [#4069](https://github.com/nicholas-fedor/watchtower/pull/4069)
+- Update golang.org/x/tools digest to 9aeae95 by @renovate[bot] in [#4068](https://github.com/nicholas-fedor/watchtower/pull/4068)
+
+## [1.24.3] - 2026-11-30
+
 ### Fixed
 
 - Rebind containers that Compose recreates in the same session by @nicholas-fedor in [#4052](https://github.com/nicholas-fedor/watchtower/pull/4052)
@@ -20,6 +249,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Chores
 
+- Update golang.org/x/exp digest to f63ec7c by @renovate[bot] in [#4064](https://github.com/nicholas-fedor/watchtower/pull/4064)
+- Update module github.com/valyala/fasthttp to v1.81.0 by @renovate[bot] in [#4065](https://github.com/nicholas-fedor/watchtower/pull/4065)
 - Update module github.com/docker/compose/v5 to v5.8.1 by @renovate[bot] in [#4062](https://github.com/nicholas-fedor/watchtower/pull/4062)
 - Update github.com/moby/extensions digest to bf2f48d by @renovate[bot] in [#4060](https://github.com/nicholas-fedor/watchtower/pull/4060)
 - Update module github.com/gofiber/contrib/v3/swaggo to v1.0.19 by @renovate[bot] in [#4055](https://github.com/nicholas-fedor/watchtower/pull/4055)
@@ -4651,7 +4882,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Compare Releases
 
-- [unreleased](https://github.com/nicholas-fedor/watchtower/compare/v1.24.2...HEAD)
+- [unreleased](https://github.com/nicholas-fedor/watchtower/compare/v1.25.1...HEAD)
+- [1.25.1](https://github.com/nicholas-fedor/watchtower/compare/v1.25.0...v1.25.1)
+- [1.25.0](https://github.com/nicholas-fedor/watchtower/compare/v1.24.3...v1.25.0)
+- [1.24.3](https://github.com/nicholas-fedor/watchtower/compare/v1.24.2...v1.24.3)
 - [1.24.2](https://github.com/nicholas-fedor/watchtower/compare/v1.24.1...v1.24.2)
 - [1.24.1](https://github.com/nicholas-fedor/watchtower/compare/v1.24.0...v1.24.1)
 - [1.24.0](https://github.com/nicholas-fedor/watchtower/compare/v1.23.2...v1.24.0)

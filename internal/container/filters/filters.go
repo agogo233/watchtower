@@ -25,14 +25,16 @@ type Filter func(FilterableContainer) bool
 
 // FilterableContainer defines an interface for container filtering.
 type FilterableContainer interface {
-	Name() string                       // Container name.
-	IsWatchtower() bool                 // Check if Watchtower instance.
-	IsJobRun() bool                     // Check if a run of a Docker Engine job.
-	Enabled() (bool, bool)              // Enabled status and presence.
-	Scope() (string, bool)              // Scope value and presence.
-	NormalizedScope() string            // Scope, or "none" when unset or empty.
-	ImageName() string                  // Image name with tag.
-	GetLabel(key string) (string, bool) // Arbitrary label value lookup.
+	Name() string                          // Container name.
+	IsWatchtower() bool                    // Check if Watchtower instance.
+	IsJobRun() bool                        // Check if a run of a Docker Engine job.
+	NameBeforeReplacement() (string, bool) // Own name, and whether it has its temporary name.
+	ReplacementOf() (string, string, bool) // Replaced container's name and short ID, and whether one exists.
+	Enabled() (bool, bool)                 // Enabled status and presence.
+	Scope() (string, bool)                 // Scope value and presence.
+	NormalizedScope() string               // Scope, or "none" when unset or empty.
+	ImageName() string                     // Image name with tag.
+	GetLabel(key string) (string, bool)    // Arbitrary label value lookup.
 }
 
 const (
@@ -148,6 +150,30 @@ func excludeOldWatchtowerFilterChain(baseFilter Filter) Filter {
 func excludeJobRunsFilterChain(baseFilter Filter) Filter {
 	return func(c FilterableContainer) bool {
 		if c.IsJobRun() {
+			return false
+		}
+
+		return baseFilter(c)
+	}
+}
+
+// excludeReplacedFilterChain wraps a base filter so that it rejects a
+// container or a replacement under the temporary name it has while an update
+// replaces the container.
+//
+// Parameters:
+//   - baseFilter: Base filter to chain.
+//
+// Returns:
+//   - Filter: Filter function that excludes containers under a temporary name
+//     and applies the base filter.
+func excludeReplacedFilterChain(baseFilter Filter) Filter {
+	return func(c FilterableContainer) bool {
+		if _, renamed := c.NameBeforeReplacement(); renamed {
+			return false
+		}
+
+		if _, _, replacement := c.ReplacementOf(); replacement {
 			return false
 		}
 
@@ -981,8 +1007,8 @@ func BuildFilter(log *zerolog.Logger,
 		stringBuilder.WriteString(scope)
 	}
 
-	// The two exclusions below wrap the whole chain, so they reject a
-	// container before any configured filter runs.
+	// The exclusions below wrap the whole chain, so they reject a container
+	// before any configured filter runs.
 	//
 	// Exclude old Watchtower containers (predecessors from self-update).
 	filter = excludeOldWatchtowerFilterChain(filter)
@@ -990,6 +1016,12 @@ func BuildFilter(log *zerolog.Logger,
 	// Exclude the containers Docker Engine runs for jobs. The engine owns
 	// their lifecycle, so no configuration option selects them.
 	filter = excludeJobRunsFilterChain(filter)
+
+	// Exclude a container an interrupted update left under its temporary
+	// name. Its update would create a replacement under the temporary name
+	// with an ID that no longer matches it, so a later session could not
+	// give the container its name back.
+	filter = excludeReplacedFilterChain(filter)
 
 	// Build filter description.
 	filterDesc := "Checking all containers (except explicitly disabled with label)"

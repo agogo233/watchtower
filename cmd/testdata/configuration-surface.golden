@@ -10,6 +10,7 @@ environment variables:
   REPO_USER
   WATCHTOWER_CLEANUP
   WATCHTOWER_COMPOSE_PROJECT
+  WATCHTOWER_CONTAINER_SCHEDULES
   WATCHTOWER_COOLDOWN_DELAY
   WATCHTOWER_COOLDOWN_PLATFORM_ARCH
   WATCHTOWER_COOLDOWN_PLATFORM_OS
@@ -84,6 +85,7 @@ environment variables:
   WATCHTOWER_NOTIFICATION_LOG_STDOUT
   WATCHTOWER_NOTIFICATION_MSTEAMS_HOOK_URL
   WATCHTOWER_NOTIFICATION_REPORT
+  WATCHTOWER_NOTIFICATION_REPORT_SKIP_UNCHANGED
   WATCHTOWER_NOTIFICATION_SKIP_TITLE
   WATCHTOWER_NOTIFICATION_SLACK_CHANNEL
   WATCHTOWER_NOTIFICATION_SLACK_HOOK_URL
@@ -111,6 +113,7 @@ environment variables:
   WATCHTOWER_SKIP_IMAGE_NAMES
   WATCHTOWER_TIMEOUT
   WATCHTOWER_TRACE
+  WATCHTOWER_UPDATE_ON_CONTAINER_START
   WATCHTOWER_UPDATE_ON_START
   WATCHTOWER_USE_COMPOSE_DEPENDS_ON
   WATCHTOWER_WARN_ON_HEAD_FAILURE
@@ -122,6 +125,7 @@ environment variables:
   WT_ORCHESTRATOR_ORIGINAL_NAME
 container labels:
   com.centurylinklabs.watchtower.changelog-url
+  com.centurylinklabs.watchtower.cleanup
   com.centurylinklabs.watchtower.compose-dir
   com.centurylinklabs.watchtower.container-chain
   com.centurylinklabs.watchtower.cooldown-delay
@@ -153,5 +157,7 @@ container labels:
   com.centurylinklabs.watchtower.lifecycle.uid
   com.centurylinklabs.watchtower.monitor-only
   com.centurylinklabs.watchtower.no-pull
+  com.centurylinklabs.watchtower.schedule
   com.centurylinklabs.watchtower.scope
   com.centurylinklabs.watchtower.stop-signal
+  com.centurylinklabs.watchtower.update-on-container-start

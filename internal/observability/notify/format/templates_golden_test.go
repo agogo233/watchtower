@@ -40,7 +40,6 @@ var legacyTemplateMessages = []string{
 	logging.StoppingContainer,
 	logging.StartedNewContainer,
 	logging.StoppingLinkedContainer,
-	logging.StartedLinkedContainer,
 	logging.RemovingImage,
 	logging.ImageUsageCheckFailed,
 	logging.WithinCooldown,
@@ -90,6 +89,8 @@ var legacyTemplateMessages = []string{
 	logging.InvalidPostUpdateTimeout,
 	logging.InvalidPreCheckTimeout,
 	logging.InvalidPostCheckTimeout,
+	logging.InvalidScheduleLabel,
+	logging.IgnoredScheduleLabel,
 	logging.UpdatePanicked,
 	logging.UpdateFailed,
 	logging.UpdateCheckFailed,
@@ -99,6 +100,10 @@ var legacyTemplateMessages = []string{
 	logging.OrchestratorCleanupFailed,
 	logging.ConfigNotRecreatable,
 	logging.ComposeContainerUninspected,
+	logging.ReplacedNameRestored,
+	logging.ReplacedNameNotRestored,
+	logging.RestoredContainerNotStarted,
+	logging.DependentNotRecreated,
 }
 
 // Disk sizes used by the image-usage budget fixtures, in bytes.
@@ -134,7 +139,7 @@ func goldenEntryData(message string) map[string]any {
 		}
 	case logging.StoppingContainer, logging.StoppingLinkedContainer:
 		return map[string]any{"container": "app", "id": "c79110000000"}
-	case logging.StartedNewContainer, logging.StartedLinkedContainer:
+	case logging.StartedNewContainer:
 		return map[string]any{"container": "app", "new_id": "d0a110000000"}
 	case logging.RemovingImage:
 		return map[string]any{
@@ -231,6 +236,22 @@ func goldenEntryData(message string) map[string]any {
 			"container_id": "abcdef123456",
 			"error":        "failed to inspect container: daemon unavailable",
 		}
+	case logging.ReplacedNameRestored:
+		return map[string]any{"container": "vpn", "id": "abcdef123456"}
+	case logging.ReplacedNameNotRestored:
+		return map[string]any{
+			"container": "vpn",
+			"id":        "abcdef123456",
+			"error":     "failed to rename container: Conflict. The container name \"/vpn\" is already in use",
+		}
+	case logging.RestoredContainerNotStarted:
+		return map[string]any{
+			"container": "vpn",
+			"id":        "abcdef123456",
+			"error":     "failed to start container abcdef123456: driver failed programming external connectivity",
+		}
+	case logging.DependentNotRecreated:
+		return map[string]any{"container": "vpn", "dependent": "backup-job"}
 	case logging.UnresolvedDependsOn:
 		return map[string]any{"container": "app", "depends_on": "missing-db"}
 	case logging.SelfDependency,
@@ -326,6 +347,19 @@ func goldenEntryData(message string) map[string]any {
 			"label":     "com.centurylinklabs.watchtower.lifecycle.post-update-timeout",
 			"value":     "soon",
 			"error":     `lifecycle hook timeout must be a whole number of minutes of 0 or more: strconv.Atoi: parsing "soon": invalid syntax`,
+		}
+	case logging.InvalidScheduleLabel:
+		return map[string]any{
+			"container": "app",
+			"label":     "com.centurylinklabs.watchtower.schedule",
+			"value":     "every day",
+			"error":     `invalid schedule "every day": expected 5 to 6 fields, found 2: [every day]`,
+		}
+	case logging.IgnoredScheduleLabel:
+		return map[string]any{
+			"container": "app",
+			"label":     "com.centurylinklabs.watchtower.schedule",
+			"value":     "0 0 4 * * *",
 		}
 	case logging.StartingAPIServer, logging.APIServerEnabled:
 		return map[string]any{"host": "0.0.0.0", "port": "8080", "tls": true}

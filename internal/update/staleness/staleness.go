@@ -27,9 +27,8 @@ var (
 //   - The container is not stale.
 //   - The container is a renamed old Watchtower instance.
 //   - The container is monitor-only.
-//   - The container is Watchtower, and the update runs once or self-updates are
-//     skipped.
-//   - The container is a Watchtower instance other than the current one.
+//   - The session may not recreate the container, as
+//     [updateParams.Params.AllowsRecreate] decides.
 //
 // Parameters:
 //   - c: The container to check.
@@ -59,23 +58,7 @@ func ShouldUpdate(
 		return false
 	}
 
-	// Skip Watchtower self-update in run-once mode
-	if config.RunOnce && c.IsWatchtower() {
-		return false
-	}
-
-	// Skip Watchtower self-update if SkipSelfUpdate is true
-	if config.SkipSelfUpdate && c.IsWatchtower() {
-		return false
-	}
-
-	// Skip other Watchtower containers from self-updates
-	if c.IsWatchtower() && config.CurrentContainerID != "" &&
-		c.ID() != config.CurrentContainerID {
-		return false
-	}
-
-	return true
+	return config.AllowsRecreate(c)
 }
 
 // parseReference validates a Docker image reference with logging.

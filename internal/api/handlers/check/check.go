@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gofiber/fiber/v3"
 	"github.com/rs/zerolog"
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
@@ -14,6 +13,8 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/container/oci"
 	"github.com/nicholas-fedor/watchtower/internal/container/provenance"
 	"github.com/nicholas-fedor/watchtower/internal/git"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
+	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 	updateParams "github.com/nicholas-fedor/watchtower/internal/update/params"
 )
@@ -28,6 +29,7 @@ type UpdateChecker interface {
 		ctx context.Context,
 		target *container.Container,
 		policy updateConfig.Policy,
+		session *auth.Session,
 	) (bool, container.ImageID, string, error)
 }
 
@@ -59,29 +61,33 @@ type ContainerCheck struct {
 }
 
 // CheckResponse is the response returned by POST /v1/check.
-//
-// Parameters/returns are documented by the handler's Swagger annotations.
 type CheckResponse struct {
-	Timestamp  string           `json:"timestamp"`
-	APIVersion string           `json:"api_version"`
-	Containers []ContainerCheck `json:"containers"`
-	Count      int              `json:"count"`
+	Timestamp  string           `doc:"When the response was generated."       format:"date-time" json:"timestamp"`
+	APIVersion string           `doc:"Version of the HTTP API."                                  json:"api_version"`
+	Containers []ContainerCheck `doc:"The result for each checked container."                    json:"containers"`
+	Count      int              `doc:"Number of containers checked."                             json:"count"`
 }
 
 // CheckFunc performs the update availability check for all watched containers.
 type CheckFunc func(ctx context.Context, images, names []string) ([]ContainerCheck, error)
 
-// extractFilterParams parses comma-separated query parameters into a slice.
-// Supports both repeated params (?name=a&name=b) and comma-separated values (?name=a,b).
-func extractFilterParams(c fiber.Ctx, key string) []string {
+// splitFilterValues splits the values of a filter query parameter into its
+// entries.
+//
+// One value can list several entries separated by commas (?name=a,b), and the
+// parameter can be repeated (?name=a&name=b). Entries are trimmed and empty
+// ones are dropped.
+//
+// Parameters:
+//   - values: The parameter's values, one for each time it appears.
+//
+// Returns:
+//   - []string: The entries, or nil when there are none.
+func splitFilterValues(values []string) []string {
 	var results []string
 
-	queryArgs := c.Request().URI().QueryArgs()
-	values := queryArgs.PeekMulti(key)
-
 	for _, v := range values {
-		parts := strings.SplitSeq(string(v), ",")
-		for p := range parts {
+		for p := range strings.SplitSeq(v, ",") {
 			trimmed := strings.TrimSpace(p)
 			if trimmed != "" {
 				results = append(results, trimmed)
@@ -108,6 +114,9 @@ func extractFilterParams(c fiber.Ctx, key string) []string {
 //   - client: Docker client.
 //   - filter: Combined container filter (general + image + name constraints).
 //   - params: Update parameters (NoPull, LabelPrecedence).
+//   - rateLimiter: Rate limiter shared by the process's registry requests.
+//     Must not be nil.
+//   - gitClient: Git monitor client.
 //
 // Returns:
 //   - []ContainerCheck: Update availability for each matching container.
@@ -117,12 +126,16 @@ func CheckForUpdates(log *zerolog.Logger,
 	client UpdateChecker,
 	filter filters.Filter,
 	params updateParams.Params,
+	rateLimiter *ratelimit.Limiter,
 	gitClient *git.Client,
 ) ([]ContainerCheck, error) {
 	containers, err := client.ListContainers(ctx, filter)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // The client's error already names the failed listing.
 	}
+
+	// The request's registry checks share one session.
+	session := auth.NewSession(params.Registry, rateLimiter)
 
 	results := make([]ContainerCheck, 0, len(containers))
 	now := time.Now().UTC()
@@ -139,7 +152,7 @@ func CheckForUpdates(log *zerolog.Logger,
 		if isGitWatched(log, c, params, gitClient) {
 			checkGitSource(ctx, log, c, params, gitClient, &result)
 		} else {
-			checkRegistrySource(ctx, log, client, c, params, &result)
+			checkRegistrySource(ctx, log, client, c, params, session, &result)
 		}
 
 		results = append(results, result)
@@ -281,6 +294,7 @@ func checkGitSource(
 //   - client: Docker client.
 //   - c: Container being checked.
 //   - params: Update parameters.
+//   - session: The request's registry session.
 //   - result: Result to populate in place.
 //
 // Returns:
@@ -291,11 +305,12 @@ func checkRegistrySource(
 	client UpdateChecker,
 	c *container.Container,
 	params updateParams.Params,
+	session *auth.Session,
 	result *ContainerCheck,
 ) {
 	result.UpdateSource = "registry"
 
-	available, latestID, latestDigest, err := client.CheckContainerUpdate(ctx, c, params.Policy)
+	available, latestID, latestDigest, err := client.CheckContainerUpdate(ctx, c, params.Policy, session)
 	if err != nil {
 		result.Error = err.Error()
 		logCheckFailure(log, c, err, "Failed to check container for updates")

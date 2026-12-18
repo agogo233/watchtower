@@ -25,6 +25,8 @@ Environment Variable: WATCHTOWER_REVIVE_STOPPED
 !!! Note
     Requires the [include-stopped](#include_stopped_containers) configuration option. Without it, Watchtower updates no stopped containers, so this option has no effect. Watchtower logs a warning at startup when it is set alone.
 
+    A stopped container whose own image is unchanged stays stopped, even when Watchtower recreates it because a container it depends on was updated.
+
 ## Include Restarting Containers
 
 Includes containers in the restarting state for monitoring and updates.
@@ -54,7 +56,7 @@ Environment Variable: WATCHTOWER_LABEL_ENABLE
     When `--label-enable` is set, only containers with `true` are monitored, ignoring those with `false` or no label.
 
 !!! Warning
-    - Dependencies on excluded containers are ignored. See [Dependencies on Unmonitored Containers](../../advanced-features/linked-containers/index.md#dependencies_on_unmonitored_containers).
+    - Dependencies on excluded containers are ignored. See [Linked Containers](../../advanced-features/linked-containers/index.md).
 
 ## Disable Specific Containers
 
@@ -71,7 +73,7 @@ Environment Variable: WATCHTOWER_DISABLE_CONTAINERS
     Regex patterns are supported. See [Regex Pattern Matching](../../getting-started/container-selection/index.md#regex_pattern_matching) for details.
 
 !!! Warning
-    - Dependencies on excluded containers are ignored. See [Dependencies on Unmonitored Containers](../../advanced-features/linked-containers/index.md#dependencies_on_unmonitored_containers).
+    - Dependencies on excluded containers are ignored. See [Linked Containers](../../advanced-features/linked-containers/index.md).
 
 ## Enable Containers by Label
 
@@ -95,7 +97,7 @@ Environment Variable: WATCHTOWER_ENABLE_CONTAINERS_BY_LABEL
     A container then matches when its label has any of those values.
 
 !!! Warning
-    - Dependencies on excluded containers are ignored. See [Dependencies on Unmonitored Containers](../../advanced-features/linked-containers/index.md#dependencies_on_unmonitored_containers).
+    - Dependencies on excluded containers are ignored. See [Linked Containers](../../advanced-features/linked-containers/index.md).
 
 ## Disable Containers by Label
 
@@ -115,7 +117,7 @@ Environment Variable: WATCHTOWER_DISABLE_CONTAINERS_BY_LABEL
     A label entry with an empty value (`key=`) performs a presence check: the label must exist on the container with any value. A non-empty value requires an exact match. A key can be listed more than once, as in `env=dev,env=test`. A container is then excluded when its label has any of those values.
 
 !!! Warning
-    - Dependencies on excluded containers are ignored. See [Dependencies on Unmonitored Containers](../../advanced-features/linked-containers/index.md#dependencies_on_unmonitored_containers).
+    - Dependencies on excluded containers are ignored. See [Linked Containers](../../advanced-features/linked-containers/index.md).
 
 ## Monitor Specific Images
 
@@ -135,7 +137,7 @@ Environment Variable: WATCHTOWER_MONITOR_IMAGE_NAMES
     for details.
 
 !!! Warning
-    - Dependencies on excluded containers are ignored. See [Dependencies on Unmonitored Containers](../../advanced-features/linked-containers/index.md#dependencies_on_unmonitored_containers).
+    - Dependencies on excluded containers are ignored. See [Linked Containers](../../advanced-features/linked-containers/index.md).
 
 ## Skip Specific Images
 
@@ -155,7 +157,7 @@ Environment Variable: WATCHTOWER_SKIP_IMAGE_NAMES
     for details.
 
 !!! Warning
-    - Dependencies on excluded containers are ignored. See [Dependencies on Unmonitored Containers](../../advanced-features/linked-containers/index.md#dependencies_on_unmonitored_containers).
+    - Dependencies on excluded containers are ignored. See [Linked Containers](../../advanced-features/linked-containers/index.md).
 
 ## Scope Filter
 
@@ -179,11 +181,12 @@ Environment Variable: WATCHTOWER_SCOPE
     See [Running Multiple Instances](../../advanced-features/running-multiple-instances/index.md).
 
 !!! Warning
-    - Dependencies on excluded containers are ignored. See [Dependencies on Unmonitored Containers](../../advanced-features/linked-containers/index.md#dependencies_on_unmonitored_containers).
+    - Dependencies on excluded containers are ignored. See [Linked Containers](../../advanced-features/linked-containers/index.md).
 
 ## Label Precedence
 
-Allows container labels (e.g., `com.centurylinklabs.watchtower.monitor-only`, `com.centurylinklabs.watchtower.no-pull`) to override corresponding flags.
+Allows container labels, such as `com.centurylinklabs.watchtower.monitor-only`, to override the corresponding configuration options.
+See [Label Precedence](../../getting-started/container-selection/index.md#label_precedence) for the options it applies to.
 
 ```text
             Argument: --label-take-precedence
@@ -211,7 +214,7 @@ Environment Variable: WATCHTOWER_USE_COMPOSE_DEPENDS_ON
     For more information on Watchtower's handling of linked containers, please reference the [Linked Containers documentation](../../advanced-features/linked-containers/index.md).
 
 !!! Warning
-    Rolling restarts are not supported when any container has linked dependencies (including Docker Compose `depends_on`, Watchtower `depends-on` labels, Docker links, network mode, or `volumes_from` dependencies).
+    Rolling restarts don't support some dependencies between containers, as [Linked Containers](../../advanced-features/linked-containers/index.md) describes.
     When [`rolling-restart`](../../configuration/update-behavior/index.md#rolling_restart) is enabled, the [`use-compose-depends-on`](../../configuration/container-selection/index.md#use_docker_compose_depends-on) configuration option controls whether Docker Compose `depends_on` labels are included in the dependency validation check.
 
 ## Copy Files During Recreate

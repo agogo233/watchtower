@@ -40,6 +40,7 @@ func updateFromContainer(log *zerolog.Logger,
 		state:          state,
 		monitorOnly:    c.IsMonitorOnly(params.Policy),
 		newContainerID: "",
+		unchecked:      false,
 	}
 	applyReportMeta(update, c, params)
 	log.Debug().
@@ -105,19 +106,36 @@ func (m Progress) AddScanned(log *zerolog.Logger,
 		Msg("Added container as scanned")
 }
 
-// Holder returns the status that holds a container by its own ID or as the
-// new container that replaced a held one earlier in the session.
+// AddUnchecked adds a monitored container whose image the session does not
+// check.
 //
-// A container that Compose created in place of a scanned one is held by the
-// scanned container's status.
+// The report leaves the container out unless a later phase gives it an
+// outcome, such as a restart with a container it depends on. The report never
+// lists it as scanned.
+//
+// Parameters:
+//   - c: Container to add.
+//   - params: Update parameters for monitor-only check.
+func (m Progress) AddUnchecked(log *zerolog.Logger, c *container.Container, params updateParams.Params) {
+	update := updateFromContainer(log, c, c.ImageID(), ScannedState, params)
+	update.unchecked = true
+	m.Add(log, update)
+	log.Debug().
+		Str("container_id", c.ID().ShortID()).
+		Str("name", c.Name()).
+		Msg("Added container as unchecked")
+}
+
+// StatusOf returns the status of the container with the given ID, or of the
+// container it replaced earlier in the session.
 //
 // Parameters:
 //   - containerID: ID of the container.
 //
 // Returns:
-//   - *ContainerStatus: The holding status, or nil when no status holds the
+//   - *ContainerStatus: The status, or nil when no status tracks the
 //     container.
-func (m Progress) Holder(containerID container.ContainerID) *ContainerStatus {
+func (m Progress) StatusOf(containerID container.ContainerID) *ContainerStatus {
 	if status, ok := m[containerID]; ok {
 		return status
 	}
@@ -137,7 +155,7 @@ func (m Progress) Holder(containerID container.ContainerID) *ContainerStatus {
 
 // UpdateFailed marks containers as failed with errors.
 //
-// A container that replaced a held one earlier in the session marks that one
+// A container that replaced a tracked one earlier in the session marks that one
 // as failed, unless that one already failed. It keeps its failure then, so a
 // failed rebind of a container from a failed Compose apply cannot hide why the
 // apply failed.
@@ -146,7 +164,7 @@ func (m Progress) Holder(containerID container.ContainerID) *ContainerStatus {
 //   - failures: Map of container IDs to errors.
 func (m Progress) UpdateFailed(log *zerolog.Logger, failures map[container.ContainerID]error) {
 	for containerID, err := range failures {
-		update := m.Holder(containerID)
+		update := m.StatusOf(containerID)
 		if update == nil {
 			log.Debug().
 				Str("container_id", containerID.ShortID()).
@@ -179,7 +197,7 @@ func (m Progress) UpdateFailed(log *zerolog.Logger, failures map[container.Conta
 //
 // A container already marked as failed keeps its failure and error, so a later
 // phase skipping it cannot hide why it failed. A container that replaced a
-// held one earlier in the session leaves that one's state as it is, since a
+// tracked one earlier in the session leaves that one's state as it is, since a
 // skipped rebind keeps the replacement running as Compose created it.
 //
 // Parameters:
@@ -187,7 +205,7 @@ func (m Progress) UpdateFailed(log *zerolog.Logger, failures map[container.Conta
 //   - skips: Map of container IDs to skip reasons.
 func (m Progress) UpdateSkipped(log *zerolog.Logger, skips map[container.ContainerID]error) {
 	for containerID, reason := range skips {
-		update := m.Holder(containerID)
+		update := m.StatusOf(containerID)
 		if update == nil {
 			log.Debug().
 				Str("container_id", containerID.ShortID()).
@@ -288,7 +306,7 @@ func (m Progress) SetLatestImage(log *zerolog.Logger, containerID container.Cont
 
 // SetNewContainerID records the ID of the container that replaced a container.
 //
-// A container the progress does not hold is skipped.
+// A container the progress does not track is skipped.
 //
 // Parameters:
 //   - log: Process logger.
@@ -309,7 +327,7 @@ func (m Progress) SetNewContainerID(log *zerolog.Logger, containerID, newID cont
 
 // SetReportMeta sets the Git and OCI report fields of a container's status.
 //
-// A container the progress does not hold is skipped.
+// A container the progress does not track is skipped.
 //
 // Parameters:
 //   - log: Process logger.
@@ -337,16 +355,16 @@ func (m Progress) SetReportMeta(log *zerolog.Logger, containerID container.Conta
 // found a newer image for keeps that state, since its recreation changes
 // neither its image nor why the scan reported it. A monitor-only container
 // with a newer image is still listed as stale, for example. A container that
-// replaced a held one earlier in the session, such as one that Compose
+// replaced a tracked one earlier in the session, such as one that Compose
 // created, becomes that one's new container ID and leaves its state as it is.
-// A container the progress does not hold is skipped.
+// A container the progress does not track is skipped.
 //
 // Parameters:
 //   - log: Process logger.
 //   - c: The container that was recreated.
 //   - newID: ID of the new container.
 func (m Progress) RecordRestart(log *zerolog.Logger, c *container.Container, newID container.ContainerID) {
-	status := m.Holder(c.ID())
+	status := m.StatusOf(c.ID())
 	if status == nil {
 		return
 	}

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,7 +18,6 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	dockerContainer "github.com/moby/moby/api/types/container"
 	dockerImage "github.com/moby/moby/api/types/image"
-	dockerNetwork "github.com/moby/moby/api/types/network"
 	dockerSystem "github.com/moby/moby/api/types/system"
 	dockerClient "github.com/moby/moby/client"
 
@@ -240,6 +238,27 @@ func expectContainerList(t *testing.T, api *mockContainer.MockAPIClient, statuse
 		Return(dockerClient.ContainerListResult{Items: listed}, nil).Once()
 }
 
+// expectImagesInUse expects the list of every container that a listing makes
+// to find the images in use, and answers each such list with one container per
+// image ID.
+//
+// Parameters:
+//   - api: Mocked Docker API.
+//   - imageIDs: IDs of the images the containers run.
+//
+// Returns:
+//   - *mockContainer.MockAPIClient_ContainerList_Call: The expectation, for a
+//     caller that makes it optional.
+func expectImagesInUse(api *mockContainer.MockAPIClient, imageIDs ...string) *mockContainer.MockAPIClient_ContainerList_Call {
+	items := make([]dockerContainer.Summary, 0, len(imageIDs))
+	for _, imageID := range imageIDs {
+		items = append(items, dockerContainer.Summary{ImageID: imageID})
+	}
+
+	return api.EXPECT().ContainerList(mock.Anything, dockerClient.ContainerListOptions{All: true}).
+		Return(dockerClient.ContainerListResult{Items: items}, nil)
+}
+
 // expectContainerFixtures expects one inspect of each container, of each
 // container it references, and of each distinct image, and answers them from
 // testdata.
@@ -313,32 +332,6 @@ func expectForceRemove(api *mockContainer.MockAPIClient) {
 		Return(dockerClient.ContainerRemoveResult{}, nil).Once()
 }
 
-// newRunningSource returns a running source container on the bridge
-// network with a MAC address and a memory swappiness setting.
-func newRunningSource() *container.Container {
-	var defaultMem int64 = 60
-
-	return modelfixture.Container(
-		containerfixture.WithNetworkMode("bridge"),
-		containerfixture.WithContainerState(dockerContainer.State{Running: true, Status: "running"}),
-		containerfixture.WithNetworkSettings(map[string]*dockerNetwork.EndpointSettings{
-			"bridge": {
-				NetworkID:  "network_bridge_id",
-				IPAddress:  netip.MustParseAddr("172.17.0.2"),
-				MacAddress: dockerNetwork.HardwareAddr("aa:bb:cc:dd:ee:ff"),
-				Aliases:    []string{"test-watchtower"},
-			},
-		}),
-		func(c *dockerContainer.InspectResponse, _ *dockerImage.InspectResponse) {
-			if c.HostConfig == nil {
-				c.HostConfig = &dockerContainer.HostConfig{}
-			}
-
-			c.HostConfig.MemorySwappiness = &defaultMem
-		},
-	)
-}
-
 func copyFromPath(filePath string) any {
 	return mock.MatchedBy(func(options dockerClient.CopyFromContainerOptions) bool {
 		return options.SourcePath == filePath
@@ -405,16 +398,15 @@ func runningImage(imageID string) *container.Container {
 	)
 }
 
-// inspected returns the inspect result of an image with id and repoDigests.
+// inspected returns the inspect result of an image with id.
 //
 // Parameters:
 //   - id: Image ID.
-//   - repoDigests: The image's repo digests.
 //
 // Returns:
 //   - dockerClient.ImageInspectResult: The inspect result.
-func inspected(id string, repoDigests ...string) dockerClient.ImageInspectResult {
-	return dockerClient.ImageInspectResult{ID: id, RepoDigests: repoDigests}
+func inspected(id string) dockerClient.ImageInspectResult {
+	return dockerClient.ImageInspectResult{ID: id}
 }
 
 func mustFileTarWithMode(t *testing.T, name string, body []byte, mode int64) []byte {

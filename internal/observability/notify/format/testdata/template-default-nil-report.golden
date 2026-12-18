@@ -3,7 +3,6 @@ Found new Git revision
 Stopping container
 Started new container
 Stopping linked container
-Started linked container
 Removing image
 Failed to list containers for image usage check, skipping removal: cannot connect to the Docker daemon
 Image is within cooldown period - not eligible for update
@@ -53,14 +52,20 @@ Invalid pre-update timeout value, using default: lifecycle hook timeout must be 
 Invalid post-update timeout value, using default: lifecycle hook timeout must be a whole number of minutes of 0 or more: strconv.Atoi: parsing "soon": invalid syntax
 Invalid pre-check timeout value, using default: lifecycle hook timeout must be a whole number of minutes of 0 or more: strconv.Atoi: parsing "1.5": invalid syntax
 Invalid post-check timeout value, using default: lifecycle hook timeout must be a whole number of minutes of 0 or more: got -5
+Ignoring invalid schedule label: invalid schedule "every day": expected 5 to 6 fields, found 2: [every day]
+Ignoring schedule label. The container-schedules option is off
 Update panicked: runtime error: invalid memory address or nil pointer dereference
 Update execution failed: failed to list containers: context deadline exceeded
 Could not check container for updates: failed to inspect image: org/app:latest: Error response from daemon: No such image: org/app:latest
 Could not pull image: Get "https://registry.example.com/v2/org/app/manifests/latest": net/http: timeout awaiting response headers
-Could not reconnect container to the network of a recreated container: failed to create container: Conflict. The container name "/torrent" is already in use
+Could not reconnect container to a recreated container: failed to create container: Conflict. The container name "/torrent" is already in use
 Starting Watchtower ephemeral self-update
 Failed to clean up ephemeral orchestrator after start failure: Error response from daemon: removal of container 0dd0dd000000 is already in progress
 Could not update container. Its configuration cannot be recreated: no image info available
 Could not inspect a container Compose created. It may lose its network if it joins a recreated container: failed to inspect container: daemon unavailable
+Restored container name after an interrupted update
+Could not restore container name after an interrupted update: failed to rename container: Conflict. The container name "/vpn" is already in use
+Could not start container after an interrupted update: failed to start container abcdef123456: driver failed programming external connectivity
+Skipping container update (a container that depends on it is not recreated)
 Unrecognized message with fields
 Unrecognized message without fields

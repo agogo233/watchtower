@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/compose/v5/pkg/api"
@@ -66,6 +67,10 @@ type Container struct {
 	ImageID container.ImageID
 }
 
+// failedUpListTimeout bounds the compose ps call that follows a failed
+// compose up, which runs even when the context of compose up has ended.
+const failedUpListTimeout = 30 * time.Second
+
 // NewClient returns an applier that talks to the Docker daemon on first Apply.
 //
 // Parameters:
@@ -80,9 +85,8 @@ func NewClient(docker dockerConfig.Docker) *Client {
 // ExportConnection sets the DOCKER_* connection variables to the Docker connection settings.
 //
 // The build tools Compose starts read the connection from these variables, because Compose
-// passes them only the daemon host. A certificate path also sets DOCKER_TLS, so they use TLS
-// when verification is off. A variable whose setting is empty or false is unset rather than
-// left stale, because those tools treat any value as set, even "0".
+// passes them the daemon host alone. A variable whose setting is empty or false is unset
+// rather than left stale.
 //
 // Parameters:
 //   - settings: Docker connection settings.
@@ -90,32 +94,16 @@ func NewClient(docker dockerConfig.Docker) *Client {
 // Returns:
 //   - error: Non-nil when a variable cannot be set or unset.
 func ExportConnection(settings dockerConfig.Docker) error {
-	tlsVerify := ""
-	if settings.TLSVerify {
-		tlsVerify = "1"
-	}
-
-	useTLS := ""
-	if settings.CertPath != "" {
-		useTLS = "1"
-	}
-
-	for _, variable := range []struct{ name, value string }{
-		{name: "DOCKER_HOST", value: settings.Host},
-		{name: "DOCKER_TLS", value: useTLS},
-		{name: "DOCKER_TLS_VERIFY", value: tlsVerify},
-		{name: "DOCKER_API_VERSION", value: settings.APIVersion},
-		{name: "DOCKER_CERT_PATH", value: settings.CertPath},
-	} {
+	for name, value := range settings.Environment() {
 		var err error
-		if variable.value == "" {
-			err = os.Unsetenv(variable.name)
+		if value == "" {
+			err = os.Unsetenv(name)
 		} else {
-			err = os.Setenv(variable.name, variable.value)
+			err = os.Setenv(name, value)
 		}
 
 		if err != nil {
-			return fmt.Errorf("%w: %s: %w", errExportEnvFailed, variable.name, err)
+			return fmt.Errorf("%w: %s: %w", errExportEnvFailed, name, err)
 		}
 	}
 
@@ -129,7 +117,8 @@ func ExportConnection(settings dockerConfig.Docker) error {
 //   - req: Project, services, labels, and build-only flag.
 //
 // Returns:
-//   - []Container: Service instances after apply.
+//   - []Container: Service instances after apply. After a failed compose up,
+//     the instances compose ps still reports.
 //   - error: Non-nil when load or apply fails.
 func (c *Client) Apply(ctx context.Context, req Request) ([]Container, error) {
 	if req.Ref.Dir == "" {
@@ -178,6 +167,8 @@ func (c *Client) Apply(ctx context.Context, req Request) ([]Container, error) {
 		return listBuilt(ctx, svc, engine, project, req.Services)
 	}
 
+	forceBuilds(project, req.Services)
+
 	err = svc.Up(ctx, project, api.UpOptions{
 		Create: api.CreateOptions{
 			Build: &api.BuildOptions{
@@ -195,7 +186,24 @@ func (c *Client) Apply(ctx context.Context, req Request) ([]Container, error) {
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("compose up: %w", err)
+		upErr := fmt.Errorf("compose up: %w", err)
+
+		// Compose can replace some services before it fails. The caller also
+		// gets the containers that run now, when compose ps reports them. A
+		// timeout or cancellation can end compose up after it replaced
+		// containers. The listing runs on a context of its own for that case.
+		listCtx, cancelList := context.WithTimeout(context.WithoutCancel(ctx), failedUpListTimeout)
+		applied, listErr := listApplied(listCtx, svc, project, req.Services)
+
+		cancelList()
+
+		if listErr != nil {
+			zerolog.Ctx(ctx).Debug().Err(listErr).Msg("Failed to list Compose containers after a failed compose up")
+
+			return nil, upErr
+		}
+
+		return applied, upErr
 	}
 
 	return listApplied(ctx, svc, project, req.Services)
@@ -328,6 +336,32 @@ func stampComposeIdentity(project *composeTypes.Project) (*composeTypes.Project,
 	}
 
 	return project, nil
+}
+
+// forceBuilds sets the build pull policy on each named service of project
+// that has a build section, so compose up rebuilds its image as
+// docker compose up --build does.
+//
+// Compose up builds a service's image only when it is missing locally, unless
+// the service's pull policy is build. Without this, an apply after the first
+// build would recreate the containers from the image of an older commit.
+// Dependencies keep their own policy because the apply neither builds nor
+// recreates them, so compose up can still pull a missing dependency image
+// when it has to create that container.
+//
+// Parameters:
+//   - project: Project about to be started, changed in place.
+//   - services: Services the apply builds and recreates.
+func forceBuilds(project *composeTypes.Project, services []string) {
+	for _, name := range services {
+		service, ok := project.Services[name]
+		if !ok || service.Build == nil {
+			continue
+		}
+
+		service.PullPolicy = composeTypes.PullPolicyBuild
+		project.Services[name] = service
+	}
 }
 
 // composeService returns the docker/compose service and its Docker API client,

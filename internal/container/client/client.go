@@ -19,6 +19,7 @@ import (
 
 	cerrdefs "github.com/containerd/errdefs"
 	dockerContainer "github.com/moby/moby/api/types/container"
+	dockerEvents "github.com/moby/moby/api/types/events"
 	dockerClient "github.com/moby/moby/client"
 	dockerAPIVersion "github.com/moby/moby/client/pkg/versions"
 
@@ -30,9 +31,8 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/container/oci"
 	"github.com/nicholas-fedor/watchtower/internal/container/recreate"
 	containerRuntime "github.com/nicholas-fedor/watchtower/internal/container/runtime"
-	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	dockerConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/docker"
-	registryConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/registry"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 )
 
@@ -120,6 +120,10 @@ type Client struct {
 	// copyFiles holds labeled file snapshots between stop and create of a recreation.
 	copyFiles copyfile.Pending
 
+	// imagesInUse supplies the image info of images the daemon deleted while
+	// containers still run them.
+	imagesInUse imageInfoStore
+
 	ClientOptions
 
 	// runtimeMu protects the cached runtime detection result.
@@ -135,19 +139,24 @@ type ClientOptions struct {
 	// Fs is the filesystem rooted at "/" that holds the container runtime
 	// marker files. The host filesystem is used when it is nil.
 	Fs fs.FS
-	// RateLimiter paces image pulls, digest checks, and image age requests per
-	// registry host. NewClient creates one when it is nil.
-	RateLimiter *ratelimit.Limiter
-	// Docker holds the settings for connecting to the Docker daemon.
-	Docker           dockerConfig.Docker
-	CPUCopyMode      string
+	// CPUCopyMode is the cpu-copy-mode configuration option.
+	CPUCopyMode string
+	// WarnOnHeadFailed is the warn-on-head-failure configuration option.
 	WarnOnHeadFailed containerImage.WarningStrategy
-	// Registry holds the settings for registry digest and image age requests.
-	Registry                registryConfig.Registry
-	RemoveVolumes           bool
-	IncludeStopped          bool
-	ReviveStopped           bool
-	IncludeRestarting       bool
+	// Docker holds the settings for connecting to the Docker daemon.
+	Docker dockerConfig.Docker
+	// OrchestratorEnv holds the environment variables that pass the process's
+	// other resolved settings to the ephemeral orchestrators this client
+	// creates.
+	OrchestratorEnv []string
+	// RemoveVolumes is the remove-volumes configuration option.
+	RemoveVolumes bool
+	// IncludeStopped is the include-stopped configuration option.
+	IncludeStopped bool
+	// IncludeRestarting is the include-restarting configuration option.
+	IncludeRestarting bool
+	// DisableMemorySwappiness is the configuration option that clears memory
+	// swappiness in a recreated container.
 	DisableMemorySwappiness bool
 }
 
@@ -196,10 +205,6 @@ func NewClient(ctx context.Context, log *zerolog.Logger, opts ClientOptions) (*C
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create Docker client: %w", err)
-	}
-
-	if opts.RateLimiter == nil {
-		opts.RateLimiter = ratelimit.New()
 	}
 
 	cli, result, err := negotiateDockerAPI(ctx, log, cli, connection)
@@ -335,8 +340,19 @@ func pingUntilServing(
 		})
 	}
 
-	noticeTimer := time.AfterFunc(daemonWaitNotice, func() { notice(nil) })
-	defer noticeTimer.Stop()
+	noticeDone := make(chan struct{})
+	noticeTimer := time.AfterFunc(daemonWaitNotice, func() {
+		notice(nil)
+		close(noticeDone)
+	})
+
+	// A notice that already started finishes before the wait returns, so it
+	// never logs after the caller has moved on.
+	defer func() {
+		if !noticeTimer.Stop() {
+			<-noticeDone
+		}
+	}()
 
 	policy := backoff.NewExponentialBackOff()
 	// Wait 1 second before the first retry.
@@ -497,6 +513,7 @@ func (c *Client) ListContainers(ctx context.Context, filter ...filters.Filter) (
 			c.api,
 			c.ClientOptions,
 			containerFilter,
+			&c.imagesInUse,
 			isPodmanRuntime,
 		)
 		if err == nil {
@@ -543,17 +560,14 @@ func (c *Client) ListContainers(ctx context.Context, filter ...filters.Filter) (
 	return containers, nil
 }
 
-// ListLabeledContainers returns the containers whose label is set to "true"
-// in the created, running, paused, exited or restarting state.
-// Podman has no restarting state, so it is left out of a Podman listing.
+// ListLabeledContainers returns the containers whose label value is "true" in
+// any state except one the daemon is removing or failed to remove.
 //
 // The include-stopped and include-restarting configuration options do not
 // apply. They choose the containers Watchtower updates. Watchtower's own
-// containers matter in any of these states, such as an orchestrator that
-// never started. Containers being removed, or left dead by a failed removal,
-// are not listed, so a caller does not try to remove them again on every
-// call. A listed container whose image is gone has no image info and is not
-// logged.
+// containers matter in any state, such as an orchestrator that never started
+// or an old instance that Podman is still stopping. A listed container whose
+// image is gone has no image info and is not logged.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
@@ -564,56 +578,134 @@ func (c *Client) ListContainers(ctx context.Context, filter ...filters.Filter) (
 //   - []*container.Container: The labeled containers.
 //   - error: Non-nil if listing fails, nil on success.
 func (c *Client) ListLabeledContainers(ctx context.Context, label string) ([]*container.Container, error) {
-	filterArgs := statusFilter(c.isPodmanRuntime(ctx), "created", "running", "paused", "exited", "restarting").
-		Add("label", label+"=true")
+	// Podman lists a container it is stopping as running yet leaves it out of
+	// a listing filtered to running containers. A listing of every state
+	// includes it.
+	listOptions := dockerClient.ContainerListOptions{
+		All:     true,
+		Filters: make(dockerClient.Filters).Add("label", label+"=true"),
+	}
 
-	listOptions := dockerClient.ContainerListOptions{All: true, Filters: filterArgs}
-
-	return inspectListedContainers(c.logger(), ctx, c.api, listOptions, nil)
+	return inspectListedContainers(c.logger(), ctx, c.api, listOptions, nil, newImageLookup(&c.imagesInUse))
 }
 
-// ListNetworkDependents returns the containers that join another container's
-// network namespace and that the update's own listing leaves out.
+// ListContainersWithLabel returns the containers of an update's listing that
+// have a label and pass the filter.
 //
-// The update lists running containers, stopped ones with the include-stopped
-// configuration option, and restarting ones with the include-restarting
-// configuration option. This lists the rest of those states and paused
-// containers, so a container that joins a recreated container is found in any
-// state. Only the containers in another container's namespace are inspected,
-// along with those the list reports without a network mode, as Podman before
-// version 6 lists every container.
+// The daemon selects the containers with the label, whatever its value, so
+// the others are not inspected. A failed listing is not retried. A not-found
+// answer for the listing is an error too.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
+//   - label: Key of the label.
+//   - filter: Selects among the labeled containers. Nil selects them all.
+//
+// Returns:
+//   - []*container.Container: The matching containers.
+//   - error: Non-nil if listing fails, nil on success.
+func (c *Client) ListContainersWithLabel(
+	ctx context.Context,
+	label string,
+	filter filters.Filter,
+) ([]*container.Container, error) {
+	// Podman has no restarting status. The runtime matters when the listing
+	// includes restarting containers.
+	isPodmanRuntime := c.IncludeRestarting && c.isPodmanRuntime(ctx)
+
+	listed, err := c.api.ContainerList(ctx, dockerClient.ContainerListOptions{
+		Filters: buildListFilterArgs(c.ClientOptions, isPodmanRuntime).Add("label", label),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errListContainersFailed, err)
+	}
+
+	return inspectSummaries(c.logger(), ctx, c.api, listed.Items, filter, newImageLookup(&c.imagesInUse))
+}
+
+// ListContainersNamed returns the containers whose name matches a pattern, in
+// any state except one the daemon is removing or failed to remove.
+//
+// The include-stopped and include-restarting configuration options do not
+// apply.
+//
+// Parameters:
+//   - ctx: Context for cancellation and timeout control.
+//   - pattern: Regular expression for the names, in the syntax of the
+//     daemon's name filter.
+//
+// Returns:
+//   - []*container.Container: The containers with a matching name.
+//   - error: Non-nil if listing fails, nil on success.
+func (c *Client) ListContainersNamed(ctx context.Context, pattern string) ([]*container.Container, error) {
+	listOptions := dockerClient.ContainerListOptions{
+		All:     true,
+		Filters: make(dockerClient.Filters).Add("name", pattern),
+	}
+
+	return inspectListedContainers(c.logger(), ctx, c.api, listOptions, nil, newImageLookup(&c.imagesInUse))
+}
+
+// ListDependents returns the containers that join another container's
+// network namespace or have a legacy link to another container, apart from
+// those the caller listed.
+//
+// It leaves out a container the daemon is removing or failed to remove. It
+// inspects those dependents and the containers the list reports without a
+// network mode, as Podman before version 6 lists every container.
+//
+// Parameters:
+//   - ctx: Context for cancellation and timeout control.
+//   - listed: The containers the caller has already listed.
 //
 // Returns:
 //   - []*container.Container: The dependents, in list order.
 //   - error: Non-nil if listing or an inspect fails for a reason other than
 //     the container being gone.
-func (c *Client) ListNetworkDependents(ctx context.Context) ([]*container.Container, error) {
-	// The states the update lists are left out. The list is read without a
-	// status filter, since Podman rejects a filter for the restarting state
-	// it does not have, and Watchtower may not know it manages Podman, for
-	// example a remote Podman host.
-	listed := buildListFilterArgs(c.ClientOptions, false)["status"]
-	unlistedStates := slices.DeleteFunc([]dockerContainer.ContainerState{
-		dockerContainer.StatePaused,
-		dockerContainer.StateCreated,
-		dockerContainer.StateExited,
-		dockerContainer.StateRestarting,
-	}, func(state dockerContainer.ContainerState) bool {
-		return listed[string(state)]
-	})
+func (c *Client) ListDependents(
+	ctx context.Context,
+	listed []*container.Container,
+) ([]*container.Container, error) {
+	// Podman lists a stopping container as running but leaves it out of a
+	// listing filtered to running containers, so the caller's containers are
+	// matched by ID rather than by state.
+	listedIDs := make(map[container.ContainerID]bool, len(listed))
+	for _, known := range listed {
+		listedIDs[known.ID()] = true
+	}
 
 	all, err := c.api.ContainerList(ctx, dockerClient.ContainerListOptions{All: true})
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errListContainersFailed, err)
 	}
 
+	// The list leaves out legacy links, but Docker names a link's target
+	// /PARENT/ALIAS for each container that links to it, as the Engine API
+	// documents for the names of a listed container.
+	linkParents := make(map[string]bool)
+
+	for _, summary := range all.Items {
+		for _, name := range summary.Names {
+			parent, alias, found := strings.Cut(container.NormalizeContainerName(name), "/")
+			if found && !strings.Contains(alias, "/") {
+				linkParents[parent] = true
+			}
+		}
+	}
+
 	candidates := make([]dockerContainer.Summary, 0, len(all.Items))
 
 	for _, summary := range all.Items {
-		if !slices.Contains(unlistedStates, summary.State) {
+		if listedIDs[container.ContainerID(summary.ID)] || container.IsRemovalState(summary.State) {
+			continue
+		}
+
+		linksTo := slices.ContainsFunc(summary.Names, func(name string) bool {
+			return linkParents[container.NormalizeContainerName(name)]
+		})
+		if linksTo {
+			candidates = append(candidates, summary)
+
 			continue
 		}
 
@@ -642,14 +734,105 @@ func (c *Client) ListNetworkDependents(ctx context.Context) ([]*container.Contai
 		}
 	}
 
-	dependents, err := inspectSummaries(c.logger(), ctx, c.api, candidates, nil)
+	dependents, err := inspectSummaries(c.logger(), ctx, c.api, candidates, nil, newImageLookup(&c.imagesInUse))
 	if err != nil {
 		return nil, err
 	}
 
 	return slices.DeleteFunc(dependents, func(dependent *container.Container) bool {
-		return dependent.NetworkContainer() == ""
+		return !dependent.NeedsOthersRunning()
 	}), nil
+}
+
+// ListContainerIDs returns the ID of every container on the host, in every
+// state.
+//
+// Parameters:
+//   - ctx: Context for cancellation and timeout control.
+//
+// Returns:
+//   - []container.ContainerID: The container IDs.
+//   - error: Non-nil if the container list fails.
+func (c *Client) ListContainerIDs(ctx context.Context) ([]container.ContainerID, error) {
+	containers, err := c.api.ContainerList(ctx, dockerClient.ContainerListOptions{All: true})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errListContainersFailed, err)
+	}
+
+	ids := make([]container.ContainerID, len(containers.Items))
+	for i, summary := range containers.Items {
+		ids[i] = container.ContainerID(summary.ID)
+	}
+
+	return ids, nil
+}
+
+// WatchContainerChanges opens a stream of the changes that can add a
+// container to the ones Watchtower monitors.
+//
+// A change is a container that the daemon:
+//   - created
+//   - started
+//   - renamed
+//   - resumed after a pause
+//
+// The stream reports the changes made after the call. It ends when ctx ends or
+// the daemon closes it, after which the caller opens a new one.
+//
+// Parameters:
+//   - ctx: Context that ends the stream.
+//
+// Returns:
+//   - <-chan container.Change: Receives each change as the daemon reports it.
+//   - <-chan error: Receives the error that ended the stream, such as ctx's
+//     error or [io.EOF] when the daemon closes it.
+func (c *Client) WatchContainerChanges(ctx context.Context) (<-chan container.Change, <-chan error) {
+	// A listing leaves out a paused container, which makes resuming it one
+	// of these changes.
+	stream := c.api.Events(ctx, dockerClient.EventsListOptions{
+		Since: "",
+		Until: "",
+		Filters: make(dockerClient.Filters).
+			Add("type", string(dockerEvents.ContainerEventType)).
+			Add("event",
+				string(dockerEvents.ActionCreate),
+				string(dockerEvents.ActionStart),
+				string(dockerEvents.ActionRename),
+				string(dockerEvents.ActionUnPause),
+			),
+	})
+
+	changes := make(chan container.Change)
+	ended := make(chan error, 1)
+
+	go func() {
+		for {
+			var change container.Change
+
+			select {
+			case message := <-stream.Messages:
+				change = container.Change{
+					ID:      container.ContainerID(message.Actor.ID),
+					Started: message.Action == dockerEvents.ActionStart,
+				}
+			case err := <-stream.Err:
+				ended <- err
+
+				return
+			}
+
+			// The caller may have stopped reading.
+			select {
+			case changes <- change:
+			case <-ctx.Done():
+				ended <- ctx.Err()
+
+				return
+			}
+		}
+	}()
+
+	return changes, ended
 }
 
 // GetContainer fetches detailed information about a specific container by its ID.
@@ -663,7 +846,7 @@ func (c *Client) ListNetworkDependents(ctx context.Context) ([]*container.Contai
 //   - error: Non-nil if retrieval fails, nil on success.
 func (c *Client) GetContainer(ctx context.Context, containerID container.ContainerID) (*container.Container, error) {
 	// Retrieve target details using helper function.
-	target, err := getSourceContainer(c.logger(), ctx, c.api, containerID, nil)
+	target, err := getSourceContainer(c.logger(), ctx, c.api, containerID, newImageLookup(&c.imagesInUse))
 	if err != nil {
 		c.logger().Debug().
 			Err(err).
@@ -804,10 +987,17 @@ func (c *Client) StopContainer(ctx context.Context, target *container.Container,
 
 // StopAndRemoveContainer stops and removes a specified container.
 //
-// AutoRemove containers that were running are left for Docker to delete after
-// stop. Non-running AutoRemove containers are removed explicitly so the name
-// is available for recreation. The remove-volumes configuration option does
-// not apply to a container whose replacement keeps its anonymous volumes.
+// The call leaves a running AutoRemove container for Docker to delete after the
+// stop and waits up to 1 minute for that removal before it removes the
+// container itself. It removes non-running AutoRemove containers itself.
+// When its removal call fails, it waits up to 1 minute more for the daemon to
+// finish the removal, even past the deadline of ctx. Either way, the name is
+// free for a replacement when the call returns. The remove-volumes
+// configuration option does not apply to a container whose replacement keeps
+// its anonymous volumes.
+// Once Docker has removed the container, that option also removes the volumes
+// that recreations of the container mounted by name, unless the container's
+// replacement mounts them again.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
@@ -817,13 +1007,15 @@ func (c *Client) StopContainer(ctx context.Context, target *container.Container,
 // Returns:
 //   - error: Non-nil if stop/removal fails, nil on success.
 func (c *Client) StopAndRemoveContainer(ctx context.Context, target *container.Container, timeout time.Duration) error {
+	removeAnonymous, removeKept := c.volumeRemoval(target)
+
 	// Stop and remove container using helper function with volume option.
 	err := stopAndRemoveSourceContainer(c.logger(),
 		ctx,
 		c.api,
 		target,
 		timeout,
-		c.RemoveVolumes && !target.KeepsAnonymousVolumes(),
+		removeAnonymous,
 	)
 	if err != nil {
 		c.logger().Debug().
@@ -840,6 +1032,10 @@ func (c *Client) StopAndRemoveContainer(ctx context.Context, target *container.C
 		Str("image", target.ImageName()).
 		Msg("Stopped and removed container")
 
+	if removeKept {
+		removeKeptVolumes(c.logger(), ctx, c.api, target)
+	}
+
 	return nil
 }
 
@@ -849,11 +1045,16 @@ func (c *Client) StopAndRemoveContainer(ctx context.Context, target *container.C
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
 //   - target: Source container to replicate.
+//   - name: Name of the new container, which no other container may have.
 //
 // Returns:
 //   - container.ContainerID: ID of the new container.
 //   - error: Non-nil if creation fails, nil on success.
-func (c *Client) CreateContainer(ctx context.Context, target *container.Container) (container.ContainerID, error) {
+func (c *Client) CreateContainer(
+	ctx context.Context,
+	target *container.Container,
+	name string,
+) (container.ContainerID, error) {
 	defer c.DiscardCopyFiles(target.ID())
 
 	clogVal := c.logger().With().
@@ -878,6 +1079,7 @@ func (c *Client) CreateContainer(ctx context.Context, target *container.Containe
 		target,
 		networkConfig,
 		clientVersion,
+		name,
 		c.DisableMemorySwappiness,
 		c.CPUCopyMode,
 		isPodmanRuntime,
@@ -893,9 +1095,27 @@ func (c *Client) CreateContainer(ctx context.Context, target *container.Containe
 			Str("new_id", newID.ShortID()).
 			Msg("Failed to copy files into new container")
 
-		cleanupFailedStartContainer(ctx, c.api, clog, newID)
+		// The container never ran, so a forced removal on a detached context
+		// deletes it even after the caller's context ends.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recreate.CleanupTimeout)
+		defer cancel()
+
+		_, rmErr := c.api.ContainerRemove(cleanupCtx, string(newID), dockerClient.ContainerRemoveOptions{Force: true})
+		if rmErr != nil {
+			clog.Debug().
+				Err(rmErr).
+				Str("new_id", newID.ShortID()).
+				Msg("Failed to clean up container after copy-file error")
+		}
 
 		return "", err
+	}
+
+	// A rebuild before the next listing would otherwise delete the new
+	// container's image along with the only copy of its image info.
+	created, err := getSourceContainer(clog, ctx, c.api, newID, newImageLookup(&c.imagesInUse))
+	if err == nil && created.HasImageInfo() {
+		c.imagesInUse.add(created.ContainerInfo().Image, created.ImageInfo())
 	}
 
 	clog.Debug().
@@ -905,47 +1125,10 @@ func (c *Client) CreateContainer(ctx context.Context, target *container.Containe
 	return newID, nil
 }
 
-// StartContainer creates and starts a new container based on an
-// existing container's configuration.
-//
-// Parameters:
-//   - ctx: Context for cancellation and timeout control.
-//   - target: Source container to replicate.
-//
-// Returns:
-//   - container.ContainerID: ID of the new container.
-//   - error: Non-nil if creation/start fails, nil on success.
-func (c *Client) StartContainer(ctx context.Context, target *container.Container) (container.ContainerID, error) {
-	clogVal := c.logger().With().
-		Str("container", target.Name()).
-		Str("image", target.ImageName()).
-		Logger()
-	clog := &clogVal
-
-	newID, err := c.CreateContainer(ctx, target)
-	if err != nil {
-		return "", err
-	}
-
-	err = startTargetContainer(ctx, c.api, clog, target, newID, c.ReviveStopped)
-	if err != nil {
-		return "", err
-	}
-
-	return newID, nil
-}
-
 // StartContainerByID starts a container by its ID directly.
 //
-// Unlike StartContainer, this does not create a new container from a source
-// configuration. It directly starts an existing, already-created container
-// using the Docker API's ContainerStart method. Callers are responsible for
-// checking whether the container should be started, for example under the
-// revive-stopped and no-restart configuration options.
-//
-// Callers use it to start a created replacement, to recover an orphaned
-// Watchtower container, and, in the ephemeral orchestrator, to start the new
-// container or restart the old one when a self-update fails.
+// It starts the container unconditionally. Callers apply the revive-stopped
+// and no-restart configuration options before they call it.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
@@ -1034,7 +1217,11 @@ func (c *Client) SetRestartPolicy(
 	return nil
 }
 
-// RemoveContainer removes a container from the Docker host.
+// RemoveContainer removes a container from the Docker host, with force.
+//
+// The remove-volumes configuration option removes the same volumes with it
+// that [Client.StopAndRemoveContainer] would. A container already gone counts
+// as removed.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
@@ -1043,53 +1230,40 @@ func (c *Client) SetRestartPolicy(
 // Returns:
 //   - error: Non-nil if removal fails, nil on success.
 func (c *Client) RemoveContainer(ctx context.Context, target *container.Container) error {
-	clogVal := c.logger().With().
-		Str("container", target.Name()).
-		Str("id", target.ID().ShortID()).
-		Logger()
-	clog := &clogVal
+	return c.removeWith(ctx, target, dockerClient.ContainerRemoveOptions{Force: true})
+}
 
-	clog.Debug().Msg("Removing container")
-
-	_, err := c.api.ContainerRemove(
-		ctx,
-		string(target.ID()),
-		dockerClient.ContainerRemoveOptions{
-			Force: true,
-		},
-	)
-	if err != nil && !cerrdefs.IsNotFound(err) {
-		clog.Debug().
-			Err(err).
-			Msg("Failed to remove container")
-
-		return fmt.Errorf("%w: %w", errRemoveContainerFailed, err)
-	}
-
-	if cerrdefs.IsNotFound(err) {
-		clog.Debug().Msg("Container already removed")
-
-		return nil
-	}
-
-	clog.Debug().Msg("Container removed")
-
-	return nil
+// RemoveStoppedContainer removes a container from the Docker host unless it
+// runs.
+//
+// The daemon refuses to remove a running, paused, or restarting container
+// without force, so a container that started after the caller last looked at
+// it stays. The remove-volumes configuration option removes the same volumes
+// with it that [Client.RemoveContainer] would. A container already gone counts
+// as removed.
+//
+// Parameters:
+//   - ctx: Context for cancellation and timeout control.
+//   - target: Container to remove.
+//
+// Returns:
+//   - error: Non-nil if removal fails, nil on success.
+func (c *Client) RemoveStoppedContainer(ctx context.Context, target *container.Container) error {
+	return c.removeWith(ctx, target, dockerClient.ContainerRemoveOptions{})
 }
 
 // RenameContainer renames an existing container to a new name.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
-//   - target: Container to rename.
+//   - containerID: ID of the container to rename.
 //   - newName: New name for the container.
 //
 // Returns:
 //   - error: Non-nil if rename fails, nil on success.
-func (c *Client) RenameContainer(ctx context.Context, target *container.Container, newName string) error {
+func (c *Client) RenameContainer(ctx context.Context, containerID container.ContainerID, newName string) error {
 	clogVal := c.logger().With().
-		Str("container", target.Name()).
-		Str("id", target.ID().ShortID()).
+		Str("id", containerID.ShortID()).
 		Str("target_name", newName).
 		Logger()
 	clog := &clogVal
@@ -1098,7 +1272,7 @@ func (c *Client) RenameContainer(ctx context.Context, target *container.Containe
 
 	_, err := c.api.ContainerRename(
 		ctx,
-		string(target.ID()),
+		string(containerID),
 		dockerClient.ContainerRenameOptions{
 			NewName: newName,
 		},
@@ -1125,6 +1299,7 @@ func (c *Client) RenameContainer(ctx context.Context, target *container.Containe
 //   - ctx: Context for the check and the engine detection.
 //   - target: Container to check.
 //   - policy: Update policy for staleness check.
+//   - session: The registry session the check's requests share.
 //
 // Returns:
 //   - bool: True if stale, false otherwise.
@@ -1135,9 +1310,10 @@ func (c *Client) IsContainerStale(
 	ctx context.Context,
 	target *container.Container,
 	policy updateConfig.Policy,
+	session *auth.Session,
 ) (bool, container.ImageID, string, error) {
 	// Use image client to perform staleness check.
-	imgClient := containerImage.NewClient(c.api, c.logger(), c.Registry, c.RateLimiter)
+	imgClient := containerImage.NewClient(c.api, c.logger(), session)
 
 	stale, newestImage, latestDigest, err := imgClient.IsContainerStale(
 		ctx,
@@ -1175,6 +1351,7 @@ func (c *Client) IsContainerStale(
 //   - ctx: Context for cancellation and timeout control.
 //   - target: Container to check.
 //   - policy: Update policy (NoPull, LabelPrecedence).
+//   - session: The registry session the check's requests share.
 //
 // Returns:
 //   - bool: True if an update is available, false otherwise.
@@ -1185,8 +1362,9 @@ func (c *Client) CheckContainerUpdate(
 	ctx context.Context,
 	target *container.Container,
 	policy updateConfig.Policy,
+	session *auth.Session,
 ) (bool, container.ImageID, string, error) {
-	imgClient := containerImage.NewClient(c.api, c.logger(), c.Registry, c.RateLimiter)
+	imgClient := containerImage.NewClient(c.api, c.logger(), session)
 
 	available, newestImage, latestDigest, err := imgClient.CheckContainerUpdate(
 		ctx,
@@ -1223,7 +1401,7 @@ func (c *Client) CheckContainerUpdate(
 // Returns:
 //   - oci.Annotations: Annotations from the image config labels, or empty.
 func (c *Client) GetImageAnnotations(ctx context.Context, imageRef string) oci.Annotations {
-	imgClient := containerImage.NewClient(c.api, c.logger(), c.Registry, c.RateLimiter)
+	imgClient := containerImage.NewClient(c.api, c.logger(), nil)
 
 	return imgClient.GetImageAnnotations(ctx, imageRef)
 }
@@ -1242,7 +1420,7 @@ func (c *Client) RemoveImageByID(
 	imageName string,
 ) error {
 	// Use image client to remove the image.
-	imgClient := containerImage.NewClient(c.api, c.logger(), c.Registry, c.RateLimiter)
+	imgClient := containerImage.NewClient(c.api, c.logger(), nil)
 
 	err := imgClient.RemoveImageByID(ctx, imageID, imageName)
 	if err != nil {
@@ -1448,6 +1626,75 @@ func (c *Client) logger() *zerolog.Logger {
 	}
 
 	return nopLog()
+}
+
+// volumeRemoval reports which volumes of a container the remove-volumes
+// configuration option removes with it.
+//
+// A container whose replacement keeps its anonymous volumes keeps them. A
+// container recreated because of another container hands the volumes it
+// keeps by name to its replacement, which mounts them by name again.
+//
+// Parameters:
+//   - target: The container to remove.
+//
+// Returns:
+//   - anonymous: Whether the removal also removes its anonymous volumes.
+//   - kept: Whether the client then removes the volumes that recreations of
+//     the container mounted by name.
+//
+//nolint:nonamedreturns // Same-type returns need names.
+func (c *Client) volumeRemoval(target *container.Container) (anonymous, kept bool) {
+	return c.RemoveVolumes && !target.KeepsAnonymousVolumes(), c.RemoveVolumes && !target.RestartsForAnother()
+}
+
+// removeWith removes a container with the removal options passed in.
+//
+// Parameters:
+//   - ctx: Context for cancellation and timeout control.
+//   - target: Container to remove.
+//   - options: Removal options, whose RemoveVolumes field it sets for the
+//     remove-volumes configuration option.
+//
+// Returns:
+//   - error: Non-nil if removal fails, nil on success.
+func (c *Client) removeWith(
+	ctx context.Context,
+	target *container.Container,
+	options dockerClient.ContainerRemoveOptions,
+) error {
+	clogVal := c.logger().With().
+		Str("container", target.Name()).
+		Str("id", target.ID().ShortID()).
+		Logger()
+	clog := &clogVal
+
+	clog.Debug().Msg("Removing container")
+
+	removeAnonymous, removeKept := c.volumeRemoval(target)
+	options.RemoveVolumes = removeAnonymous
+
+	_, err := c.api.ContainerRemove(ctx, string(target.ID()), options)
+	switch {
+	case cerrdefs.IsNotFound(err):
+		clog.Debug().Msg("Container already removed")
+	case err != nil:
+		clog.Debug().
+			Err(err).
+			Msg("Failed to remove container")
+
+		return fmt.Errorf("%w: %w", errRemoveContainerFailed, err)
+	default:
+		clog.Debug().Msg("Container removed")
+	}
+
+	// Docker leaves the volumes kept by name, also when another process
+	// removed the container.
+	if removeKept {
+		removeKeptVolumes(c.logger(), ctx, c.api, target)
+	}
+
+	return nil
 }
 
 // isPodmanRuntime reports whether the container runtime is Podman.

@@ -3,7 +3,6 @@ Found new Git revision: github.com/org/app@v1.2.0 (0123456)
 Stopped stale container: app (c79110000000)
 Started new container: app (d0a110000000)
 Stopped linked container: app (c79110000000)
-Started linked container: app (d0a110000000)
 Cleaned up old image: org/app:latest (01d110000000)
 Skipped image cleanup: org/app:latest (01d110000000): cannot connect to the Docker daemon
 org/app:latest created less than 1d ago - eligible in 22h (Thu, 08 Oct 2026 10:00:00 UTC)
@@ -53,6 +52,8 @@ Invalid pre-update timeout "-1" for app. Using the default of 1 minute
 Invalid post-update timeout "soon" for app. Using the default of 1 minute
 Invalid pre-check timeout "1.5" for app. Using the default of 1 minute
 Invalid post-check timeout "-5" for app. Using the default of 1 minute
+Ignoring the invalid schedule "every day" of app
+Ignoring the schedule "0 0 4 * * *" of app. The container-schedules option is off
 Update panicked: runtime error: invalid memory address or nil pointer dereference
 Update execution failed: failed to list containers: context deadline exceeded
 Could not check app for updates: failed to inspect image: org/app:latest: Error response from daemon: No such image: org/app:latest
@@ -62,5 +63,9 @@ Starting Watchtower ephemeral self-update
 Could not remove ephemeral orchestrator 0dd0dd000000 after it failed to start: Error response from daemon: removal of container 0dd0dd000000 is already in progress
 Could not update app: no image info available
 Could not inspect container abcdef123456 that Compose created. It may lose its network if it joins a recreated container: failed to inspect container: daemon unavailable
+Restored the name of vpn after an interrupted update
+Could not restore the name of vpn after an interrupted update: failed to rename container: Conflict. The container name "/vpn" is already in use
+Could not start vpn after an interrupted update: failed to start container abcdef123456: driver failed programming external connectivity
+Skipped vpn: backup-job depends on it and is not recreated
 Unrecognized message with fields | alpha=one beta=2 
 Unrecognized message without fields

@@ -24,20 +24,6 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/container/network"
 )
 
-// keptVolume records an anonymous volume that a recreation mounted by name.
-type keptVolume struct {
-	// Destination is the volume's path in the container, as the container
-	// declared it.
-	Destination string `json:"destination"`
-	// Volume is the name of the volume.
-	Volume string `json:"volume"`
-	// Form is how the container declared the volume: as a bind of the
-	// destination alone, as a volume mount without a source, or neither.
-	Form string `json:"form"`
-	// NoCopy is the mount's own no-copy setting, for a volume mount.
-	NoCopy bool `json:"noCopy,omitempty"`
-}
-
 const (
 	// CleanupTimeout is the timeout for cleanup operations (e.g., container remove).
 	// Using a dedicated timeout ensures cleanup completes even if the parent context is canceled.
@@ -48,32 +34,19 @@ const (
 	manifestsMinAPIVersion = "1.48"
 )
 
-// How a container declared an anonymous volume that a recreation kept.
-const (
-	// keptAsBind is a bind of the destination alone.
-	keptAsBind = "bind"
-	// keptAsMount is a volume mount without a source.
-	keptAsMount = "mount"
-	// keptAsVolume is a volume the container has without a bind or mount,
-	// such as one its image declares.
-	keptAsVolume = "volume"
-)
-
-// Errors for creating and renaming replacement containers.
+// Errors for creating replacement containers.
 var (
 	// errInspectImageFailed indicates a failure to inspect an image from the Docker daemon.
 	errInspectImageFailed = errors.New("failed to inspect image")
 	// errCreateContainerFailed indicates a failure to create a new container.
 	errCreateContainerFailed = errors.New("failed to create container")
-	// errRenameContainerFailed indicates a failure to give a created container the source container's name.
-	errRenameContainerFailed = errors.New("failed to rename container")
 )
 
-// CreateTarget creates a new container based on the source container's
-// configuration but does not start it. It applies the provided network configuration,
-// renames the container, and attaches additional networks for legacy API versions.
-// A container rebound to a recreated container's network keeps the image it
-// runs and its anonymous volumes.
+// CreateTarget creates a container from the source container's configuration
+// and network settings under the name passed in, without starting it. On API
+// versions before 1.44 it connects the networks beyond the first one after the
+// create. A container recreated because of another container keeps the image
+// it runs and its anonymous volumes.
 //
 // Parameters:
 //   - ctx: Context for cancellation and timeout control.
@@ -81,6 +54,7 @@ var (
 //   - sourceContainer: Source container to replicate.
 //   - networkConfig: Network configuration to apply to the new container.
 //   - clientVersion: Docker API version used by the client.
+//   - name: Name of the new container.
 //   - disableMemorySwappiness: If true, disables memory swappiness for Podman compatibility.
 //   - cpuCopyMode: CPU copy mode for container recreation, used for compatibility with Podman.
 //   - isPodman: If true, indicates Podman is being used for CPU compatibility.
@@ -94,6 +68,7 @@ func CreateTarget(log *zerolog.Logger,
 	sourceContainer *container.Container,
 	networkConfig *dockerNetwork.NetworkingConfig,
 	clientVersion string,
+	name string,
 	disableMemorySwappiness bool,
 	cpuCopyMode string,
 	isPodman bool,
@@ -108,12 +83,11 @@ func CreateTarget(log *zerolog.Logger,
 	config := sourceContainer.GetCreateConfig()
 	hostConfig := sourceContainer.GetCreateHostConfig()
 
-	// A container recreated only to join a recreated container's network
-	// namespace changes nothing else, so its Compose image label still names
-	// its image. A rebound container with AutoRemove keeps the volumes an
-	// earlier recreation mounted by name, since Docker does not remove those
-	// with it.
-	if sourceContainer.IsRebinding() {
+	// A container recreated because of another container is not updated, so
+	// its Compose image label still names its image. One with AutoRemove keeps
+	// the volumes an earlier recreation mounted by name, since Docker does not
+	// remove those with it.
+	if sourceContainer.RestartsForAnother() {
 		keepRunningImage(ctx, api, clog, sourceContainer, config)
 
 		if sourceContainer.KeepsAnonymousVolumes() {
@@ -121,7 +95,7 @@ func CreateTarget(log *zerolog.Logger,
 		}
 	} else {
 		syncComposeImageLabel(ctx, api, clog, sourceContainer, config, clientVersion)
-		restoreAnonymousVolumes(clog, config, hostConfig)
+		restoreAnonymousVolumes(clog, sourceContainer, config, hostConfig)
 	}
 
 	// Set MemorySwappiness to nil for Podman compatibility if flag is enabled.
@@ -166,7 +140,7 @@ func CreateTarget(log *zerolog.Logger,
 			Config:           config,
 			HostConfig:       hostConfig,
 			NetworkingConfig: createNetworkConfig,
-			Name:             "",
+			Name:             name,
 		},
 	)
 	if err != nil {
@@ -181,42 +155,6 @@ func CreateTarget(log *zerolog.Logger,
 	clog.Debug().
 		Str("new_id", string(createdContainerID)).
 		Msg("Created container successfully")
-
-	// Rename the container to the correct name to avoid conflicts during self-update
-	clog.Debug().Msg("Renaming container to correct name")
-
-	_, err = api.ContainerRename(
-		ctx,
-		createdContainer.ID,
-		dockerClient.ContainerRenameOptions{
-			NewName: sourceContainer.Name(),
-		},
-	)
-	if err != nil {
-		clog.Debug().
-			Err(err).
-			Msg("Failed to rename container")
-
-		// Clean up the created container to avoid orphaned resources
-		cleanupCtx, cancel := context.WithTimeout(
-			context.WithoutCancel(ctx),
-			CleanupTimeout,
-		)
-		defer cancel()
-
-		_, rmErr := api.ContainerRemove(
-			cleanupCtx,
-			createdContainer.ID,
-			dockerClient.ContainerRemoveOptions{Force: true},
-		)
-		if rmErr != nil {
-			clog.Warn().
-				Err(rmErr).
-				Msg("Failed to clean up container after rename error")
-		}
-
-		return "", fmt.Errorf("%w: %w", errRenameContainerFailed, err)
-	}
 
 	// Attach additional networks for legacy API if needed.
 	if versions.LessThan(clientVersion, "1.44") && len(networkConfig.EndpointsConfig) > 1 {
@@ -291,7 +229,7 @@ func keepRunningImage(
 		Err(err).
 		Str("image", config.Image).
 		Str("image_id", info.Image).
-		Msg("Image reference no longer names the running image. Recreating the rebound container from its image ID")
+		Msg("Image reference no longer names the running image. Recreating the container from its image ID")
 
 	if _, ok := config.Labels[labels.ZodiacOriginalImage]; !ok {
 		if config.Labels == nil {
@@ -335,7 +273,7 @@ func keepAnonymousVolumes(
 		return
 	}
 
-	record := readKeptVolumes(clog, config)
+	record := sourceContainer.KeptVolumes()
 	earlier := len(record)
 
 	// Docker names a volume for every volume mount point, including the
@@ -378,7 +316,7 @@ func keepAnonymousVolumes(
 
 		declared[path.Clean(bind)] = true
 		hostConfig.Binds[i] = name + ":" + bind + ":nocopy"
-		record = append(record, keptVolume{Destination: bind, Volume: name, Form: keptAsBind, NoCopy: false})
+		record = append(record, container.KeptVolume{Destination: bind, Volume: name, Form: container.KeptAsBind, NoCopy: false})
 	}
 
 	for i, declaredMount := range hostConfig.Mounts {
@@ -390,10 +328,10 @@ func keepAnonymousVolumes(
 		// volume that is empty.
 		if declaredMount.Type == dockerMount.TypeVolume && declaredMount.Source == "" && volumeAt[target] != "" {
 			options := volumeOptions(declaredMount)
-			record = append(record, keptVolume{
+			record = append(record, container.KeptVolume{
 				Destination: declaredMount.Target,
 				Volume:      volumeAt[target],
-				Form:        keptAsMount,
+				Form:        container.KeptAsMount,
 				NoCopy:      options.NoCopy,
 			})
 
@@ -416,10 +354,10 @@ func keepAnonymousVolumes(
 		}
 
 		hostConfig.Binds = append(hostConfig.Binds, point.Name+":"+point.Destination+":"+mode)
-		record = append(record, keptVolume{
+		record = append(record, container.KeptVolume{
 			Destination: point.Destination,
 			Volume:      point.Name,
-			Form:        keptAsVolume,
+			Form:        container.KeptAsVolume,
 			NoCopy:      false,
 		})
 	}
@@ -428,7 +366,7 @@ func keepAnonymousVolumes(
 		clog.Debug().
 			Str("volume", volume.Volume).
 			Str("destination", volume.Destination).
-			Msg("Keeping anonymous volume for rebound container")
+			Msg("Keeping anonymous volume")
 	}
 
 	writeKeptVolumes(clog, config, record)
@@ -446,15 +384,17 @@ func keepAnonymousVolumes(
 //
 // Parameters:
 //   - clog: Logger with container context fields.
+//   - sourceContainer: Source container the new container replaces.
 //   - config: Config for the new container, whose labels are updated in
 //     place.
 //   - hostConfig: Host config for the new container, updated in place.
 func restoreAnonymousVolumes(
 	clog *zerolog.Logger,
+	sourceContainer *container.Container,
 	config *dockerContainer.Config,
 	hostConfig *dockerContainer.HostConfig,
 ) {
-	record := readKeptVolumes(clog, config)
+	record := sourceContainer.KeptVolumes()
 	delete(config.Labels, labels.KeptVolumes)
 
 	for _, volume := range record {
@@ -464,7 +404,7 @@ func restoreAnonymousVolumes(
 		}
 
 		switch volume.Form {
-		case keptAsMount:
+		case container.KeptAsMount:
 			for i, declaredMount := range hostConfig.Mounts {
 				if declaredMount.Type == dockerMount.TypeVolume && names(declaredMount.Source, declaredMount.Target) {
 					options := volumeOptions(declaredMount)
@@ -473,7 +413,7 @@ func restoreAnonymousVolumes(
 					hostConfig.Mounts[i].VolumeOptions = &options
 				}
 			}
-		case keptAsBind, keptAsVolume:
+		case container.KeptAsBind, container.KeptAsVolume:
 			// A bind of the destination alone declares it again. A volume
 			// the container declared neither way needs no bind.
 			binds := hostConfig.Binds[:0]
@@ -484,7 +424,7 @@ func restoreAnonymousVolumes(
 				switch {
 				case !ok || !names(parsed.Source, parsed.Destination):
 					binds = append(binds, bind)
-				case volume.Form == keptAsBind:
+				case volume.Form == container.KeptAsBind:
 					binds = append(binds, volume.Destination)
 				default:
 				}
@@ -518,35 +458,6 @@ func volumeOptions(declaredMount dockerMount.Mount) dockerMount.VolumeOptions {
 	return *declaredMount.VolumeOptions
 }
 
-// readKeptVolumes returns the volumes a container's labels record as kept by
-// name.
-//
-// A record that cannot be read counts as empty.
-//
-// Parameters:
-//   - clog: Logger with container context fields.
-//   - config: Config whose labels hold the record.
-//
-// Returns:
-//   - []keptVolume: The recorded volumes, empty when there are none.
-func readKeptVolumes(clog *zerolog.Logger, config *dockerContainer.Config) []keptVolume {
-	value := config.Labels[labels.KeptVolumes]
-	if value == "" {
-		return nil
-	}
-
-	var record []keptVolume
-
-	err := json.Unmarshal([]byte(value), &record)
-	if err != nil {
-		clog.Debug().Err(err).Msg("Ignoring unreadable record of kept volumes")
-
-		return nil
-	}
-
-	return record
-}
-
 // writeKeptVolumes records the volumes a container keeps by name in its
 // labels.
 //
@@ -554,7 +465,7 @@ func readKeptVolumes(clog *zerolog.Logger, config *dockerContainer.Config) []kep
 //   - clog: Logger with container context fields.
 //   - config: Config whose labels receive the record.
 //   - record: The kept volumes. An empty record writes nothing.
-func writeKeptVolumes(clog *zerolog.Logger, config *dockerContainer.Config, record []keptVolume) {
+func writeKeptVolumes(clog *zerolog.Logger, config *dockerContainer.Config, record []container.KeptVolume) {
 	if len(record) == 0 {
 		return
 	}

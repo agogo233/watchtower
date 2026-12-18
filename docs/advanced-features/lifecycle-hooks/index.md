@@ -125,10 +125,15 @@ By default, hook commands timeout after 1 minute. Override this with timeout lab
 By default, hooks run as the monitored container's configured user and group (`uid:gid`).
 
 Both global and individual, container-specific uid/gid configurations are supported.
+A UID or GID replaces only that part of the configured user.
+When the configured user leaves out the group, Docker picks the group of the user the hook runs as.
+A value of `0` keeps the configured user's ID.
+Watchtower runs a hook as root only in a container whose configured user is root.
 
 !!! Note
     - Container labels take precedence over global flags/variables.
     - A UID or GID label outside 0 to 2147483647 logs a warning. The hook then uses the global UID or GID. Without one, it runs as the container's configured user.
+    - Labels set in the image with `LABEL` apply like labels set on the container, so an image can choose the user its hooks run as.
 
 === "Global Configuration"
 
@@ -552,7 +557,7 @@ flowchart TD
 | **Post-update** | Individual containers successfully updated | Immediately after starting new container | Command defined + hooks enabled + update successful                  | New container running              |
 | **Post-check**  | Per filtered container                     | End of update cycle                      | Command defined + hooks enabled                                      | Ignored                            |
 
-A container recreated only because it joins the network of a container Watchtower recreates runs no pre-update or post-update command. Its check commands still run when Watchtower monitors it. A pre-update command that skips a container in that network can keep the container it joins from being updated, since removing that container would cut the skipped one's network (see [Containers Sharing a Recreated Container's Network](../linked-containers/index.md#containers_sharing_a_recreated_containers_network)).
+A container that Watchtower monitors restarts with a container it depends on and runs its hooks as usual. Watchtower recreates a monitor-only or unmonitored container that joins the network of a recreated container or has a legacy link to one without running its pre-update or post-update command. Its check commands still run when Watchtower monitors it. A pre-update command that skips a container that joins another container's network or links to it can keep Watchtower from updating that other container, since recreating it would leave the skipped container bound to the removed copy (see [Linked Containers](../linked-containers/index.md)).
 
 ### Exit Code Handling
 

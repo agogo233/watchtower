@@ -1062,17 +1062,27 @@ func TestContainerStartedAt(t *testing.T) {
 // treats a mountinfo ID that names a container other than a Watchtower
 // container. A Watchtower that joins another container's network namespace
 // sees that container's hostname, hosts and resolv.conf mounts, so mountinfo
-// names the network container.
+// names the network container. A Watchtower that joins it through another
+// container in that namespace mounts the resolv.conf that the runtime wrote
+// into the directory of the network container, which detection reads instead
+// of the network mode.
+// A resolv.conf bind-mounted from the host lies in no container's directory.
 func TestGetCurrentContainerID_sharedNetworkNamespace(t *testing.T) {
 	const vpnID = "1111111111111111111111111111111111111111111111111111111111111111"
 
 	vpn := modelfixture.Container(containerfixture.WithID(vpnID), containerfixture.WithName("/vpn"))
+	// inVPNNamespace gives a container the resolv.conf that Docker writes for
+	// the network namespace of the network container.
+	inVPNNamespace := containerfixture.WithResolvConfPath("/var/lib/docker/containers/" + vpnID + "/resolv.conf")
+	// hostResolvConf gives a container the host's resolv.conf through a bind
+	// mount, which unrelated containers can share.
+	hostResolvConf := containerfixture.WithResolvConfPath("/etc/resolv.conf")
 	self := watchtowerContainer(selfID, "/watchtower", "vpn")
 	orchestrator := watchtowerContainer(orchestratorID, "/watchtower-orchestrator-"+selfID, "vpn",
 		ephemeralOrchestrator())
 	stopped := watchtowerContainer(otherID, "/watchtower-stopped", "vpn",
 		containerfixture.WithContainerState(dockerContainer.State{Status: dockerContainer.StateExited}))
-	pausedJoiner := watchtowerContainer(otherID, "/watchtower-paused", "vpn", paused())
+	pausedWatchtower := watchtowerContainer(otherID, "/watchtower-paused", "vpn", paused())
 	// restarting waits to restart, which Docker reports as running too.
 	restarting := watchtowerContainer(otherID, "/watchtower-restarting", "vpn",
 		containerfixture.WithContainerState(dockerContainer.State{
@@ -1090,6 +1100,9 @@ func TestGetCurrentContainerID_sharedNetworkNamespace(t *testing.T) {
 		// listed holds the Watchtower containers the listing returns.
 		listed  []*container.Container
 		listErr error
+		// hostResolvConf makes the network container mount the host's
+		// resolv.conf too.
+		hostResolvConf bool
 		// startTime makes /proc report when this container started.
 		startTime bool
 		// initOutside places PID 1 outside this container, as with a
@@ -1168,8 +1181,8 @@ func TestGetCurrentContainerID_sharedNetworkNamespace(t *testing.T) {
 		{
 			// With the network container's PID namespace too, PID 1 is the
 			// network container's first process, which started with the
-			// other joiner.
-			name: "a joiner started with PID 1 outside this container",
+			// other Watchtower container.
+			name: "a Watchtower container started with PID 1 outside this container",
 			listed: []*container.Container{
 				watchtowerContainer(otherID, "/watchtower-b", "vpn", startedAt(testProcessStarted.Add(500*time.Millisecond))),
 				watchtowerContainer(selfID, "/watchtower-a", "vpn", startedAt(testProcessStarted.Add(-time.Hour))),
@@ -1188,7 +1201,7 @@ func TestGetCurrentContainerID_sharedNetworkNamespace(t *testing.T) {
 		},
 		{
 			name:         "a paused Watchtower container joins as well",
-			listed:       []*container.Container{self, pausedJoiner},
+			listed:       []*container.Container{self, pausedWatchtower},
 			wantID:       selfID,
 			wantDetected: true,
 		},
@@ -1232,11 +1245,59 @@ func TestGetCurrentContainerID_sharedNetworkNamespace(t *testing.T) {
 			wantID: vpnID,
 		},
 		{
-			// Every joiner reports the network container's hostname, so
-			// hostname matching cannot tell them apart either and is skipped.
+			// Every Watchtower container in the namespace reports the network
+			// container's hostname. Matching by hostname can't tell them apart
+			// either, so detection doesn't try it.
 			name:    "several Watchtower containers join",
 			listed:  []*container.Container{self, watchtowerContainer(otherID, "/watchtower-b", "vpn")},
 			wantErr: errAmbiguousOwnContainer,
+		},
+		{
+			name:         "a Watchtower container joins through a container that joins the network container",
+			listed:       []*container.Container{watchtowerContainer(selfID, "/watchtower", "app", inVPNNamespace)},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			name: "a direct and a chained Watchtower container join",
+			listed: []*container.Container{
+				watchtowerContainer(otherID, "/watchtower-b", "vpn"),
+				watchtowerContainer(selfID, "/watchtower", "app", inVPNNamespace),
+			},
+			wantErr: errAmbiguousOwnContainer,
+		},
+		{
+			name: "a Watchtower container joins through a container on Podman",
+			listed: []*container.Container{watchtowerContainer(selfID, "/watchtower", "app", containerfixture.WithResolvConfPath(
+				"/run/containers/storage/overlay-containers/"+vpnID+"/userdata/resolv.conf",
+			))},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			// A Watchtower container whose resolv.conf the runtime did not
+			// write still joins by its network mode.
+			name:         "a Watchtower container joins directly with a resolv.conf of its own",
+			listed:       []*container.Container{watchtowerContainer(selfID, "/watchtower", "vpn", hostResolvConf)},
+			wantID:       selfID,
+			wantDetected: true,
+		},
+		{
+			name: "an unrelated Watchtower container shares a bind-mounted resolv.conf",
+			listed: []*container.Container{
+				watchtowerContainer(selfID, "/watchtower", "vpn", hostResolvConf),
+				watchtowerContainer(otherID, "/watchtower-b", "", hostResolvConf),
+			},
+			hostResolvConf: true,
+			wantID:         selfID,
+			wantDetected:   true,
+		},
+		{
+			name: "a Watchtower container joins a container outside the network container's namespace",
+			listed: []*container.Container{watchtowerContainer(selfID, "/watchtower", "app", containerfixture.WithResolvConfPath(
+				"/var/lib/docker/containers/"+otherID+"/resolv.conf",
+			))},
+			wantID: vpnID,
 		},
 		{
 			name:       "the network container cannot be inspected",
@@ -1252,8 +1313,9 @@ func TestGetCurrentContainerID_sharedNetworkNamespace(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// The several-joiners cases must fail without hostname matching,
-			// which would succeed with this HOSTNAME.
+			// The cases with more than one Watchtower container in the
+			// namespace must fail without hostname matching, which would
+			// succeed with this HOSTNAME.
 			t.Setenv("HOSTNAME", "vpn-hostname")
 
 			fsys := fstest.MapFS{}
@@ -1272,6 +1334,11 @@ func TestGetCurrentContainerID_sharedNetworkNamespace(t *testing.T) {
 				writeProcFile(t, fsys, cgroupFile(), "12:memory:/docker/"+tt.cgroupID+"\n")
 			}
 
+			mounted := vpn
+			if tt.hostResolvConf {
+				mounted = modelfixture.Container(containerfixture.WithID(vpnID), containerfixture.WithName("/vpn"), hostResolvConf)
+			}
+
 			client := mockContainerClient.NewMockContainerReader(t)
 
 			switch {
@@ -1280,10 +1347,10 @@ func TestGetCurrentContainerID_sharedNetworkNamespace(t *testing.T) {
 					Return(nil, tt.inspectErr).Once()
 			case tt.cgroupID != "":
 				client.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, container.ContainerID(vpnID)).
-					Return(vpn, nil).Once()
+					Return(mounted, nil).Once()
 			default:
 				client.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, container.ContainerID(vpnID)).
-					Return(vpn, nil).Once()
+					Return(mounted, nil).Once()
 				client.EXPECT().ListLabeledContainers(mock.Anything, labels.Watchtower).
 					Return(tt.listed, tt.listErr).Once()
 			}

@@ -14,6 +14,15 @@ const (
 	MonitorOnly = "com.centurylinklabs.watchtower.monitor-only"
 	// NoPull prevents Watchtower from pulling a new image for this container (true/false).
 	NoPull = "com.centurylinklabs.watchtower.no-pull"
+	// Cleanup removes the container's old image after an update (true/false).
+	Cleanup = "com.centurylinklabs.watchtower.cleanup"
+	// UpdateOnContainerStart set to false keeps Watchtower from updating this
+	// container when it first starts (true/false).
+	UpdateOnContainerStart = "com.centurylinklabs.watchtower.update-on-container-start"
+	// Schedule is a cron expression that replaces the schedule configuration
+	// option for this container when the container-schedules configuration
+	// option is on.
+	Schedule = "com.centurylinklabs.watchtower.schedule"
 	// DependsOn lists container names this container depends on, comma-separated.
 	DependsOn = "com.centurylinklabs.watchtower.depends-on"
 	// ContainerChain accumulates container IDs across Watchtower self-updates, comma-separated.

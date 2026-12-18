@@ -1,6 +1,7 @@
 package container
 
 import (
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -41,23 +42,58 @@ type Container struct {
 	// LinkedToRestarting reports whether the container restarts because a
 	// container it depends on restarts.
 	LinkedToRestarting bool
-	// Rebinding reports whether the container is recreated only to join the
-	// network namespace of a container that is recreated. A rebound container
-	// keeps its image and its running state and runs no lifecycle hooks.
+	// Rebinding reports whether Watchtower recreates the container without an
+	// update, to bind it to a recreated container whose network it joins or
+	// that it has a legacy link to. A rebound container keeps its image and
+	// its running state and doesn't run lifecycle hooks.
 	Rebinding bool
 	// Stale reports whether the container's image is out of date and the
 	// container is to be updated.
 	Stale bool
 }
 
+// Change is a change to a container that the Docker daemon reported.
+type Change struct {
+	// ID is the ID of the container.
+	ID ContainerID
+	// Started is true when the container started and false for every other
+	// change.
+	Started bool
+}
+
 // Constants for container operations.
 const (
-	linkPartsCount = 2 // Number of parts expected in a link (name:alias)
-
 	// watchtowerOldPrefix starts the name a self-update gives the Watchtower
 	// container it replaces.
 	watchtowerOldPrefix = "watchtower-old-"
+
+	// replacedInfix joins the name and short ID of a container that was
+	// running in the name it takes once it steps aside for its replacement.
+	replacedInfix = "-replaced-"
+
+	// replacedStoppedInfix joins the name and short ID of a container that was
+	// not running in the name it takes once it steps aside for its
+	// replacement.
+	replacedStoppedInfix = "-replaced-stopped-"
+
+	// replacementInfix joins a container's name and short ID in the name its
+	// replacement takes until the container steps aside.
+	replacementInfix = "-replacement-"
+
+	// TemporaryNamePattern matches the names an update gives a container and
+	// its replacement while it replaces the container, in the regular
+	// expression syntax of the daemon's name filter.
+	TemporaryNamePattern = `(` + replacedInfix + `|` + replacedStoppedInfix + `|` + replacementInfix + `)` +
+		shortIDPattern + `$`
+
+	// shortIDPattern matches the short container ID that ends a temporary
+	// name.
+	shortIDPattern = `[0-9a-f]{12}`
 )
+
+// replacementNamePattern matches the name [Container.ReplacementName] gives a
+// replacement and captures the replaced container's name and short ID.
+var replacementNamePattern = regexp.MustCompile(`^(.+)` + replacementInfix + `(` + shortIDPattern + `)$`)
 
 // nopLog returns a fresh discarded logger for optional construction and fallbacks.
 // It is not a package-level logger store: each call allocates a new Nop instance.
@@ -112,6 +148,23 @@ func NewContainer(
 	return c
 }
 
+// NamePattern returns the regular expression that matches the whole container
+// name passed in, in the syntax of the daemon's name filter.
+//
+// Parameters:
+//   - name: The container's name, without a leading slash.
+//
+// Returns:
+//   - string: The pattern, with any regular expression characters in the name
+//     quoted.
+func NamePattern(name string) string {
+	// Docker matches the filter against the name with and without its leading
+	// slash, and Podman before version 4.4 matches it against the name without
+	// the slash. The pattern leaves out the slash, and its anchors keep it from
+	// matching longer names.
+	return "^" + regexp.QuoteMeta(name) + "$"
+}
+
 // IsLinkedToRestarting returns whether the container is linked to a restarting container.
 //
 // Returns:
@@ -134,8 +187,9 @@ func (c *Container) SetLinkedToRestarting(value bool) {
 	c.LinkedToRestarting = value
 }
 
-// IsRebinding reports whether the container is recreated only to join the
-// network namespace of a container that is recreated.
+// IsRebinding reports whether Watchtower recreates the container without an
+// update, to bind it to a recreated container whose network it joins or that
+// it has a legacy link to.
 //
 // Returns:
 //   - bool: True when the container is to be rebound.
@@ -146,8 +200,9 @@ func (c *Container) IsRebinding() bool {
 	return c.Rebinding
 }
 
-// SetRebinding sets whether the container is recreated only to join the
-// network namespace of a container that is recreated.
+// SetRebinding sets whether Watchtower recreates the container without an
+// update, to bind it to a recreated container whose network it joins or that
+// it has a legacy link to.
 //
 // Parameters:
 //   - value: New state value.
@@ -161,15 +216,15 @@ func (c *Container) SetRebinding(value bool) {
 // KeepsAnonymousVolumes reports whether the container's replacement mounts its
 // anonymous volumes, so removing the container must keep them.
 //
-// A rebound container keeps them. A running container with AutoRemove set
-// keeps none, because the daemon removes its anonymous volumes when it removes
-// the stopped container. Mounting one by name would create a new, empty named
-// volume.
+// A container recreated because of another container keeps them. A running
+// container with AutoRemove set keeps none, because the daemon removes its
+// anonymous volumes when it removes the stopped container. Mounting one by
+// name would create a new, empty named volume.
 //
 // Returns:
 //   - bool: True when the replacement mounts the container's anonymous volumes.
 func (c *Container) KeepsAnonymousVolumes() bool {
-	return c.IsRebinding() && !c.RemovedOnStop()
+	return c.RestartsForAnother() && !c.RemovedOnStop()
 }
 
 // VolumesFromDestinations returns the mount destinations of the containers
@@ -363,6 +418,24 @@ func (c *Container) IsCreated() bool {
 	return info.State.Status == dockerContainer.StateCreated
 }
 
+// IsBeingRemoved reports whether the daemon is removing the container or
+// failed to remove it.
+//
+// Such a container cannot be started again. The daemon removes a dead one when
+// it restarts.
+//
+// Returns:
+//   - bool: True in the removing or dead state, false otherwise.
+func (c *Container) IsBeingRemoved() bool {
+	info := c.ContainerInfo()
+
+	if info == nil || info.State == nil {
+		return false
+	}
+
+	return IsRemovalState(info.State.Status)
+}
+
 // Name returns the normalized name of the container.
 //
 // Returns:
@@ -383,15 +456,77 @@ func (c *Container) OldWatchtowerName() string {
 	return watchtowerOldPrefix + c.ID().ShortID()
 }
 
-// ReplacedName returns the name a container takes while its replacement is
-// created under its own name.
+// ReplacedName returns the name a container takes once it steps aside for
+// its replacement.
 //
 // The name is the container's name followed by "-replaced-" and its short ID.
+// A container that is not running gets "-replaced-stopped-" instead. The name
+// then records whether the container ran before the update.
 //
 // Returns:
-//   - string: The container's name while it is being replaced.
+//   - string: The container's name while its replacement takes over.
 func (c *Container) ReplacedName() string {
-	return c.Name() + "-replaced-" + c.ID().ShortID()
+	if !c.IsRunning() {
+		return c.Name() + replacedStoppedInfix + c.ID().ShortID()
+	}
+
+	return c.Name() + replacedInfix + c.ID().ShortID()
+}
+
+// NameBeforeReplacement returns the name a container had before it took the
+// name [Container.ReplacedName] gives it.
+//
+// Returns:
+//   - string: The container's own name, which is its current name when it
+//     has no temporary name.
+//   - bool: True when the container has its temporary name, false otherwise.
+func (c *Container) NameBeforeReplacement() (string, bool) {
+	if name, found := strings.CutSuffix(c.Name(), replacedStoppedInfix+c.ID().ShortID()); found {
+		return name, true
+	}
+
+	return strings.CutSuffix(c.Name(), replacedInfix+c.ID().ShortID())
+}
+
+// StoppedBeforeReplacement reports whether a container's temporary name
+// records that the container had stopped before it stepped aside for its
+// replacement.
+//
+// Returns:
+//   - bool: True for a name [Container.ReplacedName] gives a stopped
+//     container, false otherwise.
+func (c *Container) StoppedBeforeReplacement() bool {
+	return strings.HasSuffix(c.Name(), replacedStoppedInfix+c.ID().ShortID())
+}
+
+// ReplacementName returns the name a replacement of the container takes while
+// the container still has its own name.
+//
+// The name is the container's name followed by "-replacement-" and its short
+// ID.
+//
+// Returns:
+//   - string: The replacement's name until the container steps aside.
+func (c *Container) ReplacementName() string {
+	return c.Name() + replacementInfix + c.ID().ShortID()
+}
+
+// ReplacementOf returns the container that a container under the name
+// [Container.ReplacementName] gives would replace.
+//
+// Returns:
+//   - name: The replaced container's own name.
+//   - shortID: The replaced container's short ID.
+//   - found: True when the container has a replacement's name.
+//
+//nolint:nonamedreturns // Same-type returns need names.
+func (c *Container) ReplacementOf() (name, shortID string, found bool) {
+	match := replacementNamePattern.FindStringSubmatch(c.Name())
+	if match == nil {
+		return "", "", false
+	}
+
+	return match[1], match[2], true
 }
 
 // ImageID returns the ID of the container's image.
@@ -562,6 +697,27 @@ func ensureImageTag(name string) string {
 	return name + ":latest"
 }
 
+// IsLocalBuild reports whether the Docker daemon built an image and has never
+// pulled or pushed it.
+//
+// The daemon reports this record only with the containerd image store and
+// Docker Engine API version 1.53 or later, so false does not mean the image
+// came from a registry.
+//
+// Parameters:
+//   - info: The image info, or nil.
+//
+// Returns:
+//   - bool: True if the image's identity lists a build and no registry
+//     location, false otherwise.
+func IsLocalBuild(info *dockerImage.InspectResponse) bool {
+	if info == nil || info.Identity == nil {
+		return false
+	}
+
+	return len(info.Identity.Build) > 0 && len(info.Identity.Pull) == 0
+}
+
 // NormalizeContainerName trims the leading "/" from container names.
 //
 // Parameters:
@@ -593,4 +749,16 @@ func IsOldContainer(name string) bool {
 	n := strings.TrimLeft(name, "/")
 
 	return strings.HasPrefix(n, watchtowerOldPrefix)
+}
+
+// IsRemovalState reports whether a container state means the daemon is
+// removing the container or failed to remove it.
+//
+// Parameters:
+//   - state: The state the daemon reports for the container.
+//
+// Returns:
+//   - bool: True for the removing and dead states, false otherwise.
+func IsRemovalState(state dockerContainer.ContainerState) bool {
+	return state == dockerContainer.StateRemoving || state == dockerContainer.StateDead
 }

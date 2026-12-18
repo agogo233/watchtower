@@ -33,6 +33,7 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/container/filters"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
 	"github.com/nicholas-fedor/watchtower/internal/observability/notify"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	"github.com/nicholas-fedor/watchtower/internal/settings"
 	notifyConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/notify"
@@ -49,6 +50,7 @@ const (
 	watchtowerLabelKey   = "com.centurylinklabs.watchtower"
 	scopeLabelKey        = "com.centurylinklabs.watchtower.scope"
 	orchestratorLabelKey = "com.centurylinklabs.watchtower.ephemeral-orchestrator"
+	scheduleLabelKey     = "com.centurylinklabs.watchtower.schedule"
 )
 
 // runStopTimeout bounds the wait for run to return after its process context
@@ -151,6 +153,21 @@ func runFixtureContainer(id, name, created string, labels map[string]string) *co
 		},
 		&dockerImage.InspectResponse{ID: "sha256:" + id},
 	)
+}
+
+// changeStream returns a stream of container changes with the channel that
+// receives ctx's error when ctx ends the stream. A test writes the changes to
+// the stream.
+func changeStream(ctx context.Context) (chan container.Change, <-chan error) {
+	ended := make(chan error, 1)
+
+	go func() {
+		<-ctx.Done()
+
+		ended <- ctx.Err()
+	}()
+
+	return make(chan container.Change), ended
 }
 
 // currentWatchtower returns the Watchtower container the tests run as.
@@ -422,14 +439,20 @@ func TestRun_RunOnce(t *testing.T) {
 		{
 			name:       "outside a container",
 			hostBinary: true,
-			want:       []string{"GetVersion", "ListContainers filtered"},
+			want:       []string{"GetVersion", "ListContainers filtered", "ListContainersNamed"},
 		},
 		{
 			// The old-instance cleanup lists the Watchtower containers to find
 			// the current one's scope and skips when it is not listed.
 			name:    "in a container",
 			current: currentWatchtower(),
-			want:    []string{"GetVersion", "ListContainers filtered", "ListLabeledContainers", "SetRestartPolicy c0c0 no"},
+			want: []string{
+				"GetVersion",
+				"ListContainers filtered",
+				"ListContainersNamed",
+				"ListLabeledContainers",
+				"SetRestartPolicy c0c0 no",
+			},
 		},
 	}
 
@@ -438,6 +461,7 @@ func TestRun_RunOnce(t *testing.T) {
 			mockClient := mockCmd.NewMockDockerClient(t)
 			mockClient.EXPECT().GetVersion().Return("1.47")
 			mockClient.EXPECT().ListContainers(mock.Anything, withFilter).Return(nil, nil)
+			mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil)
 			mockClient.EXPECT().ListLabeledContainers(mock.Anything, watchtowerLabelKey).Return(nil, nil).Maybe()
 			mockClient.EXPECT().SetRestartPolicy(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
@@ -455,6 +479,53 @@ func TestRun_RunOnce(t *testing.T) {
 			require.NoError(t, proc.run(newRunCommand(t, proc, "--run-once"), nil))
 
 			assert.Equal(t, tt.want, runCalls(mockClient))
+		})
+	}
+}
+
+// TestRun_RunOnceReportSkipUnchanged verifies that run passes the
+// notification-report-skip-unchanged configuration option to the update
+// session. A run-once session with no containers sends its report unless the
+// run sets the option.
+func TestRun_RunOnceReportSkipUnchanged(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		wantReport bool
+	}{
+		{name: "option set", args: []string{"--notification-report-skip-unchanged"}, wantReport: false},
+		{name: "option unset", args: nil, wantReport: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockClient := mockCmd.NewMockDockerClient(t)
+			mockClient.EXPECT().ListContainers(mock.Anything, withFilter).Return(nil, nil)
+			mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil)
+
+			proc := newRunProcess(t, runTestState{client: mockClient})
+			proc.pid = func() int { return 4242 }
+
+			log, logs := logcapture.New(zerolog.InfoLevel)
+
+			reporting, err := notify.NewNotifier(log, notifyConfig.Notify{
+				Level:  "info",
+				URLs:   []string{"logger://"},
+				Report: true,
+			})
+			require.NoError(t, err)
+
+			reporting.RegisterHook(log)
+			proc.notifier = reporting
+			proc.log = log
+
+			args := append([]string{"--run-once", "--no-startup-message", "--notification-report"}, tt.args...)
+			require.NoError(t, proc.run(newRunCommand(t, proc, args...), nil))
+
+			// Close sends every queued notification before it returns.
+			reporting.Close()
+
+			assert.Equal(t, tt.wantReport, strings.Contains(logs.String(), "0 Scanned, 0 Updated"))
 		})
 	}
 }
@@ -649,12 +720,13 @@ func TestRun_PublishedPortsBlockSelfUpdates(t *testing.T) {
 
 			mockClient := mockCmd.NewMockDockerClient(t)
 			mockClient.EXPECT().ListContainers(mock.Anything, withFilter).Return([]*container.Container{current}, nil)
+			mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil)
 			mockClient.EXPECT().ListLabeledContainers(mock.Anything, orchestratorLabelKey).Return(nil, nil)
 			mockClient.EXPECT().ListLabeledContainers(mock.Anything, watchtowerLabelKey).Return([]*container.Container{current}, nil)
 			mockClient.EXPECT().GetVersion().Return("1.47")
 
 			if tt.wantCheck {
-				mockClient.EXPECT().IsContainerStale(mock.Anything, current, mock.Anything).
+				mockClient.EXPECT().IsContainerStale(mock.Anything, current, mock.Anything, mock.Anything).
 					Return(false, current.ImageID(), "", nil).Once()
 			}
 
@@ -677,11 +749,12 @@ func TestRun_ScheduledUpdate(t *testing.T) {
 
 	mockClient := mockCmd.NewMockDockerClient(t)
 	mockClient.EXPECT().ListContainers(mock.Anything, withFilter).Return([]*container.Container{current}, nil)
+	mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil)
 	mockClient.EXPECT().ListLabeledContainers(mock.Anything, orchestratorLabelKey).Return(nil, nil)
 	mockClient.EXPECT().ListLabeledContainers(mock.Anything, watchtowerLabelKey).Return([]*container.Container{current}, nil)
 	mockClient.EXPECT().GetVersion().Return("1.47")
-	mockClient.EXPECT().IsContainerStale(mock.Anything, current, mock.Anything).
-		RunAndReturn(func(context.Context, *container.Container, updateConfig.Policy) (bool, container.ImageID, string, error) {
+	mockClient.EXPECT().IsContainerStale(mock.Anything, current, mock.Anything, mock.Anything).
+		RunAndReturn(func(context.Context, *container.Container, updateConfig.Policy, *auth.Session) (bool, container.ImageID, string, error) {
 			checks.Add(1)
 
 			return false, current.ImageID(), "", nil
@@ -701,6 +774,147 @@ func TestRun_ScheduledUpdate(t *testing.T) {
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
 		assert.Equal(t, int32(1), checks.Load(), "the scheduled update did not run once after the hour")
+
+		cancel()
+		<-done
+	})
+}
+
+// TestRun_updateOnContainerStart verifies that the update-on-container-start
+// option makes continuous mode follow the containers the daemon starts and
+// check a new one soon after it starts, long before the next scheduled run.
+// The client mock fails the test on a check of Watchtower's own container,
+// because the session targets the new container alone.
+func TestRun_updateOnContainerStart(t *testing.T) {
+	current := currentWatchtower()
+	app := runFixtureContainer("a99", "/app", "2026-10-08T12:00:00Z", nil)
+
+	var (
+		// stream holds the stream of container changes once the stream opens.
+		stream atomic.Pointer[chan container.Change]
+		// appExists reports whether the host has the new container yet.
+		appExists atomic.Bool
+		// checks counts the staleness checks of the new container.
+		checks atomic.Int32
+	)
+
+	// host returns the containers the host has.
+	host := func() []*container.Container {
+		if appExists.Load() {
+			return []*container.Container{current, app}
+		}
+
+		return []*container.Container{current}
+	}
+
+	mockClient := mockCmd.NewMockDockerClient(t)
+	mockClient.EXPECT().ListContainers(mock.Anything, withFilter).
+		RunAndReturn(func(context.Context, ...filters.Filter) ([]*container.Container, error) {
+			return host(), nil
+		})
+	mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil)
+	mockClient.EXPECT().ListLabeledContainers(mock.Anything, orchestratorLabelKey).Return(nil, nil)
+	mockClient.EXPECT().ListLabeledContainers(mock.Anything, watchtowerLabelKey).Return([]*container.Container{current}, nil)
+	mockClient.EXPECT().GetVersion().Return("1.47")
+	mockClient.EXPECT().WatchContainerChanges(mock.Anything).
+		RunAndReturn(func(ctx context.Context) (<-chan container.Change, <-chan error) {
+			changes, ended := changeStream(ctx)
+
+			stream.Store(&changes)
+
+			return changes, ended
+		}).Once()
+	mockClient.EXPECT().ListContainerIDs(mock.Anything).
+		RunAndReturn(func(context.Context) ([]container.ContainerID, error) {
+			ids := make([]container.ContainerID, 0, len(host()))
+			for _, c := range host() {
+				ids = append(ids, c.ID())
+			}
+
+			return ids, nil
+		})
+	mockClient.EXPECT().GetContainer(mock.Anything, app.ID()).Return(app, nil)
+	mockClient.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything, mock.Anything).
+		RunAndReturn(func(context.Context, *container.Container, updateConfig.Policy, *auth.Session) (bool, container.ImageID, string, error) {
+			checks.Add(1)
+
+			return false, app.ImageID(), "", nil
+		}).Maybe()
+
+	proc := newRunProcess(t, runTestState{client: mockClient, current: current, currentID: current.ID()})
+
+	cmd := newRunCommand(t, proc, "--update-on-container-start", "--schedule", "@every 1h")
+
+	synctest.Test(t, func(t *testing.T) {
+		cancel, done := runInBackground(t, proc, cmd)
+
+		// The first read of the host takes the containers that exist as known.
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.NotNil(t, stream.Load(), "the stream of container changes was not opened")
+		assert.Zero(t, checks.Load(), "a container that existed at startup was checked")
+
+		appExists.Store(true)
+
+		*stream.Load() <- container.Change{ID: app.ID(), Started: true}
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		assert.Equal(t, int32(1), checks.Load(), "the started container was not checked once")
+
+		cancel()
+		<-done
+	})
+}
+
+// TestRun_containerSchedules verifies that the container-schedules option
+// makes continuous mode follow a container's schedule label. The scheduler
+// checks the labeled container at the first run of the label's schedule, long
+// before the schedule option's first run. The client mock fails the test on a
+// check of Watchtower's own container, which follows the schedule option.
+func TestRun_containerSchedules(t *testing.T) {
+	current := currentWatchtower()
+	app := runFixtureContainer("a99", "/app", "2026-10-08T12:00:00Z",
+		map[string]string{scheduleLabelKey: "@every 1h"})
+
+	// checks counts the staleness checks of the labeled container.
+	var checks atomic.Int32
+
+	mockClient := mockCmd.NewMockDockerClient(t)
+	mockClient.EXPECT().ListContainers(mock.Anything, withFilter).Return([]*container.Container{current, app}, nil)
+	mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil)
+	mockClient.EXPECT().ListLabeledContainers(mock.Anything, orchestratorLabelKey).Return(nil, nil)
+	mockClient.EXPECT().ListLabeledContainers(mock.Anything, watchtowerLabelKey).Return([]*container.Container{current}, nil)
+	mockClient.EXPECT().GetVersion().Return("1.47")
+	mockClient.EXPECT().WatchContainerChanges(mock.Anything).
+		RunAndReturn(func(ctx context.Context) (<-chan container.Change, <-chan error) {
+			changes, ended := changeStream(ctx)
+
+			return changes, ended
+		}).Once()
+	mockClient.EXPECT().ListContainersWithLabel(mock.Anything, scheduleLabelKey, mock.Anything).
+		Return([]*container.Container{app}, nil)
+	mockClient.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything, mock.Anything).
+		RunAndReturn(func(context.Context, *container.Container, updateConfig.Policy, *auth.Session) (bool, container.ImageID, string, error) {
+			checks.Add(1)
+
+			return false, app.ImageID(), "", nil
+		}).Maybe()
+
+	proc := newRunProcess(t, runTestState{client: mockClient, current: current, currentID: current.ID()})
+
+	cmd := newRunCommand(t, proc, "--container-schedules", "--schedule", "@every 3h")
+
+	synctest.Test(t, func(t *testing.T) {
+		cancel, done := runInBackground(t, proc, cmd)
+
+		time.Sleep(59 * time.Minute)
+		synctest.Wait()
+		assert.Zero(t, checks.Load(), "an update ran before the first run of the label's schedule")
+
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		assert.Equal(t, int32(1), checks.Load(), "the labeled container was not checked once on its own schedule")
 
 		cancel()
 		<-done
@@ -734,6 +948,7 @@ func TestRun_UpdatesAfterCleanup(t *testing.T) {
 
 			return []*container.Container{current}, nil
 		})
+	mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil)
 
 	proc := newRunProcess(t, runTestState{client: mockClient, current: current, currentID: current.ID()})
 
@@ -871,19 +1086,20 @@ func TestRun_APISharesUpdateLock(t *testing.T) {
 
 	mockClient := mockCmd.NewMockDockerClient(t)
 	mockClient.EXPECT().ListContainers(mock.Anything, withFilter).Return([]*container.Container{current}, nil)
+	mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil)
 	mockClient.EXPECT().ListLabeledContainers(mock.Anything, orchestratorLabelKey).Return(nil, nil)
 	mockClient.EXPECT().ListLabeledContainers(mock.Anything, watchtowerLabelKey).Return([]*container.Container{current}, nil)
 	mockClient.EXPECT().GetVersion().Return("1.47").Maybe()
 	// The update at startup's staleness check waits for the test. A second
 	// update, which a separate lock would let run, finds the container fresh.
-	mockClient.EXPECT().IsContainerStale(mock.Anything, current, mock.Anything).
-		RunAndReturn(func(context.Context, *container.Container, updateConfig.Policy) (bool, container.ImageID, string, error) {
+	mockClient.EXPECT().IsContainerStale(mock.Anything, current, mock.Anything, mock.Anything).
+		RunAndReturn(func(context.Context, *container.Container, updateConfig.Policy, *auth.Session) (bool, container.ImageID, string, error) {
 			close(entered)
 			<-release
 
 			return false, current.ImageID(), "", nil
 		}).Once()
-	mockClient.EXPECT().IsContainerStale(mock.Anything, current, mock.Anything).
+	mockClient.EXPECT().IsContainerStale(mock.Anything, current, mock.Anything, mock.Anything).
 		Return(false, current.ImageID(), "", nil).Maybe()
 
 	proc := newRunProcess(t, runTestState{client: mockClient, current: current, currentID: current.ID()})

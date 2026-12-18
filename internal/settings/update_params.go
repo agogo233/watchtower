@@ -22,7 +22,6 @@ func (c Config) UpdateParams(overrides RunOverrides) updateParams.Params {
 
 	return updateParams.Params{
 		Filter:              filterFn,
-		Cleanup:             c.Update.Cleanup,
 		NoRestart:           c.Update.NoRestart,
 		ReviveStopped:       c.Client.ReviveStopped,
 		Timeout:             c.Update.StopTimeout,
@@ -44,6 +43,7 @@ func (c Config) UpdateParams(overrides RunOverrides) updateParams.Params {
 		Git:                 c.Git.Defaults,
 		GitTimeout:          c.Git.Timeout,
 		GitComposeStash:     c.Git.ComposeStash,
+		ContainerSchedules:  c.Schedule.ContainerSchedules,
 		ComposeProjects:     c.Git.ComposeProjects,
 		Registry:            c.Registry,
 		Docker:              c.Docker,

@@ -32,8 +32,8 @@ type RollbackClient interface {
 
 // Renamer gives a container a new name.
 type Renamer interface {
-	// RenameContainer gives the container a new name.
-	RenameContainer(ctx context.Context, target *container.Container, newName string) error
+	// RenameContainer gives the container with the ID a new name.
+	RenameContainer(ctx context.Context, containerID container.ContainerID, newName string) error
 }
 
 // ReplacementRemover removes a replacement that failed.
@@ -59,14 +59,15 @@ type Predecessor struct {
 }
 
 // TemporaryRename is a container's rename to a temporary name, so its
-// replacement can be created under the container's own name.
+// replacement can take the container's own name.
 //
-// Its methods do nothing on the zero value, which renamed nothing.
+// Its methods do nothing on the zero value, which has no container to rename.
 type TemporaryRename struct {
-	// source is the renamed container.
+	// source is the container to rename.
 	source *container.Container
-	// originalName is the name the rename freed. It is empty when the
-	// container already had its temporary name, so a rollback keeps it.
+	// originalName is the name the rename freed. It is empty before the
+	// rename and when the container already had its temporary name, which a
+	// rollback then keeps.
 	originalName string
 	// renamed is true while the container is under its temporary name.
 	renamed bool
@@ -191,40 +192,70 @@ func (p *Predecessor) Retire(ctx context.Context, client RestartPolicySetter) {
 	DisableOldRestarts(p.log, ctx, p.rename.source, client)
 }
 
-// RenameForReplacement renames a container to a temporary name, so its
-// replacement can be created under the container's own name.
+// NewTemporaryRename returns the rename of a container that still has its
+// own name.
+//
+// Until [TemporaryRename.Rename] succeeds, a rollback removes the replacement
+// and leaves the container's name alone.
+//
+// Parameters:
+//   - source: The container to replace.
+//
+// Returns:
+//   - TemporaryRename: The rename, with the container under its own name.
+func NewTemporaryRename(source *container.Container) TemporaryRename {
+	return TemporaryRename{source: source}
+}
+
+// ResumeRename returns the rename of a container already under its temporary
+// name, such as one an earlier process left, so the rename can be undone.
+//
+// Parameters:
+//   - source: The container under its temporary name.
+//   - originalName: The name the rename freed. A rollback of a rename with
+//     an empty name leaves the container under its temporary name.
+//
+// Returns:
+//   - TemporaryRename: The rename, with the container under its temporary name.
+func ResumeRename(source *container.Container, originalName string) TemporaryRename {
+	return TemporaryRename{source: source, originalName: originalName, renamed: true}
+}
+
+// Rename gives the container its temporary name, so its replacement can take
+// the container's own name.
 //
 // Parameters:
 //   - ctx: Context for the rename.
 //   - client: Container client for the rename.
-//   - source: The container to replace.
-//   - tempName: The name the container takes while its replacement is made.
+//   - tempName: The container's name until its replacement takes over.
 //
 // Returns:
-//   - TemporaryRename: The rename, with the container under its temporary name.
 //   - error: The client's error when the rename fails.
-func RenameForReplacement(
-	ctx context.Context,
-	client Renamer,
-	source *container.Container,
-	tempName string,
-) (TemporaryRename, error) {
-	err := client.RenameContainer(ctx, source, tempName)
-	if err != nil {
-		return TemporaryRename{}, err //nolint:wrapcheck // The client's error already names the failed rename.
+func (tr *TemporaryRename) Rename(ctx context.Context, client Renamer, tempName string) error {
+	if tr.source == nil {
+		return nil
 	}
 
-	return TemporaryRename{source: source, originalName: source.Name(), renamed: true}, nil
+	err := client.RenameContainer(ctx, tr.source.ID(), tempName)
+	if err != nil {
+		return err //nolint:wrapcheck // The client's error already names the failed rename.
+	}
+
+	tr.originalName = tr.source.Name()
+	tr.renamed = true
+
+	return nil
 }
 
 // Rollback undoes the rename after the replacement failed to be created or
 // started, so the container takes its name back.
 //
-// A replacement that was created holds the container's name, so it is
-// removed first. Since the update may have run out of time, the rename back
-// keeps ctx's values without its cancellation or deadline and gets the stop
-// timeout plus 30 seconds. A container that already had its temporary name
-// keeps it.
+// Rollback first removes the replacement when one exists, since it may hold
+// the container's name, and does so also for a container that still has its
+// own name. Because the update may have run out of time, the rename back keeps
+// the values of the update's context without its cancellation or deadline and
+// gets the stop timeout plus 30 seconds. A container that already had its
+// temporary name keeps it.
 //
 // Parameters:
 //   - log: Logger that names the container.
@@ -243,20 +274,20 @@ func (tr *TemporaryRename) Rollback(
 	newContainerID container.ContainerID,
 	config updateParams.Params,
 ) error {
-	if !tr.renamed {
+	if tr.source == nil {
 		return nil
 	}
 
 	removeFailedReplacement(log, ctx, client, tr.source, newContainerID, config)
 
-	if tr.originalName == "" {
+	if !tr.renamed || tr.originalName == "" {
 		return nil
 	}
 
 	renameCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), config.DetachedTimeout())
 	defer cancel()
 
-	err := client.RenameContainer(renameCtx, tr.source, tr.originalName)
+	err := client.RenameContainer(renameCtx, tr.source.ID(), tr.originalName)
 	if err != nil {
 		return err //nolint:wrapcheck // The client's error already names the failed rename.
 	}
@@ -303,10 +334,12 @@ func renameToOldName(
 			Msg("Skipping rename of a Watchtower container that already has its old name")
 
 		// A rollback leaves the container under the old name it already had.
-		return TemporaryRename{source: c, originalName: "", renamed: true}, nil
+		return ResumeRename(c, ""), nil
 	}
 
-	rename, err := RenameForReplacement(ctx, client, c, oldName)
+	rename := NewTemporaryRename(c)
+
+	err := rename.Rename(ctx, client, oldName)
 	if err != nil {
 		return rename, err
 	}

@@ -94,38 +94,38 @@ func handoffEnv(oldID string) orchestratorEnv {
 type handoffCalls struct {
 	stop   *mock.Call
 	rename *mock.Call
-	start  *mock.Call
+	create *mock.Call
 }
 
-// expectHandoffStart expects the old container to be inspected, stopped,
-// renamed out of the way, and then used to create and start the replacement,
-// which startErr fails when set.
+// expectHandoffCreate expects the orchestrator to stop and rename the
+// inspected old container, then create the replacement from it. A create
+// error, when the caller passes one, fails the create.
 //
 // Parameters:
 //   - client: Mocked container client.
 //   - old: The Watchtower container being replaced.
-//   - startErr: Error the replacement start returns.
+//   - createErr: Error the replacement create returns.
 //
 // Returns:
-//   - handoffCalls: The stop, rename, and start expectations.
-func expectHandoffStart(client *mockSelfupdate.MockHandoffClient, old *container.Container, startErr error) handoffCalls {
+//   - handoffCalls: The stop, rename, and create expectations.
+func expectHandoffCreate(client *mockSelfupdate.MockHandoffClient, old *container.Container, createErr error) handoffCalls {
 	client.EXPECT().GetContainer(mock.Anything, old.ID()).Return(old, nil).Once()
 
 	newID := handoffNewID
-	if startErr != nil {
+	if createErr != nil {
 		newID = ""
 	}
 
 	return handoffCalls{
 		stop: client.EXPECT().StopContainer(mock.Anything, old, orchestratorStopTimeout).Return(nil).Once(),
-		rename: client.EXPECT().RenameContainer(mock.Anything, old, old.OldWatchtowerName()).
+		rename: client.EXPECT().RenameContainer(mock.Anything, old.ID(), old.OldWatchtowerName()).
 			Return(nil).Once(),
-		start: client.EXPECT().StartContainer(mock.Anything, old).Return(newID, startErr).Once(),
+		create: client.EXPECT().CreateContainer(mock.Anything, old, old.Name()).Return(newID, createErr).Once(),
 	}
 }
 
-// expectHandoffFinish expects the replacement to be verified running and the
-// old container to be removed.
+// expectHandoffFinish expects the orchestrator to start and check the
+// replacement, then remove the old container.
 //
 // Parameters:
 //   - client: Mocked container client.
@@ -134,6 +134,7 @@ func expectHandoffStart(client *mockSelfupdate.MockHandoffClient, old *container
 // Returns:
 //   - *mock.Call: The removal expectation.
 func expectHandoffFinish(client *mockSelfupdate.MockHandoffClient, old *container.Container) *mock.Call {
+	client.EXPECT().StartContainerByID(mock.Anything, handoffNewID).Return(nil).Once()
 	client.EXPECT().GetContainer(mock.Anything, handoffNewID).
 		Return(createEphemeralHandoffContainer(string(handoffNewID), nil), nil).Once()
 
@@ -146,14 +147,17 @@ func expectHandoffFinish(client *mockSelfupdate.MockHandoffClient, old *containe
 //   - client: Mocked container client.
 //   - old: The Watchtower container being replaced.
 func expectHandoff(client *mockSelfupdate.MockHandoffClient, old *container.Container) {
-	expectHandoffStart(client, old, nil)
+	expectHandoffCreate(client, old, nil)
 	expectHandoffFinish(client, old)
 }
 
-// Test_orchestrateSelfUpdate verifies the order of the self-update handoff,
-// that a failed stop or create leaves the old container in charge, that the
-// replacement is created from the new image with the container chain, and
-// that old image cleanup tolerates an image in use or already gone.
+// Test_orchestrateSelfUpdate verifies the self-update handoff:
+//   - its steps run in order
+//   - a failed stop or create leaves the old container in charge
+//   - the replacement uses the new image and the container chain
+//   - a recreation because of another container keeps the image the old
+//     container runs
+//   - old image cleanup tolerates an image in use or already gone
 func Test_orchestrateSelfUpdate(t *testing.T) {
 	t.Parallel()
 
@@ -164,9 +168,9 @@ func Test_orchestrateSelfUpdate(t *testing.T) {
 
 		old := createEphemeralHandoffContainer("wt-old-id-ok", nil)
 		client := mockSelfupdate.NewMockHandoffClient(t)
-		calls := expectHandoffStart(client, old, nil)
+		calls := expectHandoffCreate(client, old, nil)
 		remove := expectHandoffFinish(client, old)
-		mock.InOrder(calls.stop, calls.rename, calls.start, remove)
+		mock.InOrder(calls.stop, calls.rename, calls.create, remove)
 
 		err := orchestrateSelfUpdate(newTestLogger(t), t.Context(), client, handoffEnv("wt-old-id-ok"))
 		require.NoError(t, err)
@@ -186,9 +190,9 @@ func Test_orchestrateSelfUpdate(t *testing.T) {
 		require.True(t, old.HasExposedPorts())
 
 		client := mockSelfupdate.NewMockHandoffClient(t)
-		calls := expectHandoffStart(client, old, nil)
+		calls := expectHandoffCreate(client, old, nil)
 		expectHandoffFinish(client, old)
-		mock.InOrder(calls.stop, calls.start)
+		mock.InOrder(calls.stop, calls.create)
 
 		err := orchestrateSelfUpdate(newTestLogger(t), t.Context(), client, handoffEnv("wt-old-ports"))
 		require.NoError(t, err)
@@ -218,10 +222,10 @@ func Test_orchestrateSelfUpdate(t *testing.T) {
 		old := createEphemeralHandoffContainer("wt-old-create-fail", nil)
 		client := mockSelfupdate.NewMockHandoffClient(t)
 		createErr := errors.New("failed to create container: simulated create failure")
-		calls := expectHandoffStart(client, old, createErr)
-		renameBack := client.EXPECT().RenameContainer(mock.Anything, old, "watchtower").Return(nil).Once()
+		calls := expectHandoffCreate(client, old, createErr)
+		renameBack := client.EXPECT().RenameContainer(mock.Anything, old.ID(), "watchtower").Return(nil).Once()
 		restart := client.EXPECT().StartContainerByID(mock.Anything, old.ID()).Return(nil).Once()
-		mock.InOrder(calls.stop, calls.rename, calls.start, renameBack, restart)
+		mock.InOrder(calls.stop, calls.rename, calls.create, renameBack, restart)
 
 		err := orchestrateSelfUpdate(newTestLogger(t), t.Context(), client, handoffEnv("wt-old-create-fail"))
 		require.Same(t, createErr, err)
@@ -232,8 +236,8 @@ func Test_orchestrateSelfUpdate(t *testing.T) {
 
 		old := createEphemeralHandoffContainer("wt-old-pin", nil)
 		client := mockSelfupdate.NewMockHandoffClient(t)
-		calls := expectHandoffStart(client, old, nil)
-		calls.start.Run(func(args mock.Arguments) {
+		calls := expectHandoffCreate(client, old, nil)
+		calls.create.Run(func(args mock.Arguments) {
 			created, ok := args.Get(1).(*container.Container)
 			require.True(t, ok)
 			assert.Equal(t, "watchtower:v2", created.ImageName())
@@ -241,6 +245,30 @@ func Test_orchestrateSelfUpdate(t *testing.T) {
 		expectHandoffFinish(client, old)
 
 		err := orchestrateSelfUpdate(newTestLogger(t), t.Context(), client, handoffEnv("wt-old-pin"))
+		require.NoError(t, err)
+	})
+
+	// A new image that is the ID of the image the old container runs means
+	// another container caused the recreation. The replacement then keeps
+	// that image under the old container's unchanged image reference.
+	t.Run("keeps the image the old container runs when the new image is its ID", func(t *testing.T) {
+		t.Parallel()
+
+		old := createEphemeralHandoffContainer("wt-old-rebind", nil)
+		client := mockSelfupdate.NewMockHandoffClient(t)
+		calls := expectHandoffCreate(client, old, nil)
+		calls.create.Run(func(args mock.Arguments) {
+			created, ok := args.Get(1).(*container.Container)
+			require.True(t, ok)
+			assert.True(t, created.RestartsForAnother())
+			assert.Equal(t, "watchtower:v1", created.ImageName())
+		})
+		expectHandoffFinish(client, old)
+
+		env := handoffEnv("wt-old-rebind")
+		env.newImage = old.ContainerInfo().Image
+
+		err := orchestrateSelfUpdate(newTestLogger(t), t.Context(), client, env)
 		require.NoError(t, err)
 	})
 
@@ -293,8 +321,8 @@ func Test_orchestrateSelfUpdate(t *testing.T) {
 				old.ContainerInfo().HostConfig.NetworkMode = dockerContainer.NetworkMode(tt.networkMode)
 
 				client := mockSelfupdate.NewMockHandoffClient(t)
-				calls := expectHandoffStart(client, old, nil)
-				calls.start.Run(func(args mock.Arguments) {
+				calls := expectHandoffCreate(client, old, nil)
+				calls.create.Run(func(args mock.Arguments) {
 					created, ok := args.Get(1).(*container.Container)
 					require.True(t, ok)
 					assert.Equal(t, tt.want, string(created.GetCreateHostConfig().NetworkMode))
@@ -317,8 +345,8 @@ func Test_orchestrateSelfUpdate(t *testing.T) {
 
 		old := createEphemeralHandoffContainer("wt-old-chain", nil)
 		client := mockSelfupdate.NewMockHandoffClient(t)
-		calls := expectHandoffStart(client, old, nil)
-		calls.start.Run(func(args mock.Arguments) {
+		calls := expectHandoffCreate(client, old, nil)
+		calls.create.Run(func(args mock.Arguments) {
 			created, ok := args.Get(1).(*container.Container)
 			require.True(t, ok)
 

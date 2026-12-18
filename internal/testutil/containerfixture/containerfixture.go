@@ -167,6 +167,19 @@ func WithRepoTags(tags []string) Update {
 	}
 }
 
+// WithImageIdentity sets the identity the daemon records for the mock image.
+//
+// Parameters:
+//   - identity: Build and pull records of the image.
+//
+// Returns:
+//   - Update: Function to set Identity on image metadata.
+func WithImageIdentity(identity *dockerImage.Identity) Update {
+	return func(_ *dockerContainer.InspectResponse, i *dockerImage.InspectResponse) {
+		i.Identity = identity
+	}
+}
+
 // WithLinks sets dependency links for the mock container.
 //
 // Parameters:
@@ -323,6 +336,20 @@ func WithNetworkMode(mode string) Update {
 		}
 
 		c.HostConfig.NetworkMode = dockerContainer.NetworkMode(mode)
+	}
+}
+
+// WithResolvConfPath sets the host path of the resolv.conf the container
+// mounts.
+//
+// Parameters:
+//   - path: Host path of the resolv.conf.
+//
+// Returns:
+//   - Update: Function to set ResolvConfPath in the container inspect data.
+func WithResolvConfPath(path string) Update {
+	return func(c *dockerContainer.InspectResponse, _ *dockerImage.InspectResponse) {
+		c.ResolvConfPath = path
 	}
 }
 
@@ -524,6 +551,40 @@ func WithEnv(env []string) Update {
 		}
 
 		c.Config.Env = env
+	}
+}
+
+// WithWorkingDir sets the working directory on the mock container's Config.
+//
+// Parameters:
+//   - workingDir: Absolute path the container's process starts in.
+//
+// Returns:
+//   - Update: Function to set the working directory in container Config.
+func WithWorkingDir(workingDir string) Update {
+	return func(c *dockerContainer.InspectResponse, _ *dockerImage.InspectResponse) {
+		if c.Config == nil {
+			c.Config = &dockerContainer.Config{}
+		}
+
+		c.Config.WorkingDir = workingDir
+	}
+}
+
+// WithLogConfig sets the log driver on the mock container's HostConfig.
+//
+// Parameters:
+//   - logConfig: Log driver and its options.
+//
+// Returns:
+//   - Update: Function to set the log driver in container HostConfig.
+func WithLogConfig(logConfig dockerContainer.LogConfig) Update {
+	return func(c *dockerContainer.InspectResponse, _ *dockerImage.InspectResponse) {
+		if c.HostConfig == nil {
+			c.HostConfig = &dockerContainer.HostConfig{}
+		}
+
+		c.HostConfig.LogConfig = logConfig
 	}
 }
 

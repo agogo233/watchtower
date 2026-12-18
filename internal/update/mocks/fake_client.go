@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	containerClient "github.com/nicholas-fedor/watchtower/internal/container/client"
 	"github.com/nicholas-fedor/watchtower/internal/container/filters"
 	"github.com/nicholas-fedor/watchtower/internal/container/oci"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 )
 
@@ -31,39 +33,37 @@ type FakeClient struct {
 // It defines container states, staleness, and fake operation results.
 // Counter fields use atomic.Int32 for thread-safe concurrent access.
 type TestData struct {
-	IsContainerStaleError      error                                          // Error to return from IsContainerStale (for testing).
-	ListContainersError        error                                          // Error to return from ListContainers (for testing).
-	StopContainerError         error                                          // Error to return from StopContainer (for testing).
-	StartContainerError        error                                          // Error to return from StartContainer (for testing).
-	StartContainerByIDError    error                                          // Error to return from StartContainerByID (for testing).
-	CreateContainerError       error                                          // Error to return from CreateContainer (for testing).
-	RemoveImageError           error                                          // Error to return from RemoveImageByID (for testing).
-	LastStartedContainer       *container.Container                           // Last container passed to StartContainer.
-	SetRestartPolicyCtx        context.Context                                // Last context passed to SetRestartPolicy.
-	CreateContainerCtx         context.Context                                // Last context passed to CreateContainer.
-	RenameContainerCtx         context.Context                                // Last context passed to RenameContainer.
-	StartContainerByIDCtx      context.Context                                // Last context passed to StartContainerByID.
-	GetContainerCtx            context.Context                                // Last context passed to GetContainer.
-	StopAndRemoveContainerCtx  context.Context                                // Last context passed to StopAndRemoveContainer.
-	GetImageDiskUsageError     error                                          // Error to return from GetImageDiskUsage.
-	ListNetworkDependentsError error                                          // Error to return from ListNetworkDependents.
-	ContainersByID             map[container.ContainerID]*container.Container // Map of containers by ID.
-	Staleness                  map[string]bool                                // Map of container names to staleness status.
-	ImageAnnotations           map[string]oci.Annotations                     // OCI annotations returned per image reference.
-	LastStopAndRemoveID        container.ContainerID                          // ID of the last container passed to StopAndRemoveContainer.
-	LastCreatedContainerID     container.ContainerID                          // ID returned by the last successful CreateContainer call.
-	LastRenameTarget           string                                         // Last new name passed to RenameContainer.
-	NameOfContainerToKeep      string                                         // Name of the container to avoid stopping.
-	LastContainerChain         string                                         // Last container chain passed to CreateEphemeralOrchestrator.
-	LastStartedContainerID     container.ContainerID                          // ID returned by the last successful StartContainer call.
-	SetRestartPolicyID         container.ContainerID                          // Last container ID passed to SetRestartPolicy.
-	RenameTargets              []string                                       // Ordered list of rename targets.
-	Containers                 []*container.Container                         // List of mock containers.
-	NetworkDependents          []*container.Container                         // Containers returned by ListNetworkDependents.
-	FailedImageIDs             []container.ImageID                            // List of image IDs that should fail removal.
-	StopOrder                  []string                                       // Order in which containers were stopped.
-	CreateOrder                []string                                       // Order in which containers were created.
-	StartOrder                 []string                                       // Order in which containers were started.
+	IsContainerStaleError     error                                          // Error to return from IsContainerStale (for testing).
+	ListContainersError       error                                          // Error to return from ListContainers (for testing).
+	StopContainerError        error                                          // Error to return from StopContainer (for testing).
+	StartContainerByIDError   error                                          // Error to return from StartContainerByID (for testing).
+	CreateContainerError      error                                          // Error to return from CreateContainer (for testing).
+	RemoveImageError          error                                          // Error to return from RemoveImageByID (for testing).
+	SetRestartPolicyCtx       context.Context                                // Last context passed to SetRestartPolicy.
+	CreateContainerCtx        context.Context                                // Last context passed to CreateContainer.
+	RenameContainerCtx        context.Context                                // Last context passed to RenameContainer.
+	StartContainerByIDCtx     context.Context                                // Last context passed to StartContainerByID.
+	GetContainerCtx           context.Context                                // Last context passed to GetContainer.
+	StopAndRemoveContainerCtx context.Context                                // Last context passed to StopAndRemoveContainer.
+	GetImageDiskUsageError    error                                          // Error to return from GetImageDiskUsage.
+	ListDependentsError       error                                          // Error to return from ListDependents.
+	ContainersByID            map[container.ContainerID]*container.Container // Map of containers by ID.
+	Staleness                 map[string]bool                                // Map of container names to staleness status.
+	ImageAnnotations          map[string]oci.Annotations                     // OCI annotations returned per image reference.
+	LastStopAndRemoveID       container.ContainerID                          // ID of the last container passed to StopAndRemoveContainer.
+	LastCreatedContainerID    container.ContainerID                          // ID returned by the last successful CreateContainer call.
+	LastRenameTarget          string                                         // Last new name passed to RenameContainer.
+	NameOfContainerToKeep     string                                         // Name of the container to avoid stopping.
+	LastContainerChain        string                                         // Last container chain passed to CreateEphemeralOrchestrator.
+	LastExecUser              string                                         // User passed to the last ExecuteCommand call.
+	SetRestartPolicyID        container.ContainerID                          // Last container ID passed to SetRestartPolicy.
+	RenameTargets             []string                                       // Ordered list of rename targets.
+	Containers                []*container.Container                         // List of mock containers.
+	Dependents                []*container.Container                         // Containers returned by ListDependents.
+	FailedImageIDs            []container.ImageID                            // List of image IDs that should fail removal.
+	StopOrder                 []string                                       // Order in which containers were stopped.
+	CreateOrder               []string                                       // Order in which containers were created.
+	StartOrder                []string                                       // Names of the containers started by ID, in start order.
 	// OperationOrder records client method names in call order for handoff sequencing assertions.
 	OperationOrder               []string
 	LastRestartPolicy            dockerContainer.RestartPolicy  // Last policy passed to SetRestartPolicy.
@@ -71,13 +71,11 @@ type TestData struct {
 	ListContainersFailCount      int                            // Number of times ListContainers should fail before succeeding.
 	StopContainerFailCount       int                            // Number of times StopContainer should fail before succeeding.
 	SimulatedLatency             time.Duration                  // Simulated latency for operations (default 0 for fast tests, set for context cancellation tests).
-	LastExecUID                  int                            // UID passed to the last ExecuteCommand call.
-	LastExecGID                  int                            // GID passed to the last ExecuteCommand call.
 	TriedToRemoveImageCount      atomic.Int32                   // Number of times RemoveImageByID was called.
 	RenameContainerCount         atomic.Int32                   // Number of times RenameContainer was called.
 	StopContainerCount           atomic.Int32                   // Number of times StopContainer was called.
 	StopAndRemoveContainerCount  atomic.Int32                   // Number of times StopAndRemoveContainer was called.
-	StartContainerCount          atomic.Int32                   // Number of times StartContainer was called.
+	StartContainerByIDCount      atomic.Int32                   // Number of times StartContainerByID was called.
 	CreateContainerCount         atomic.Int32                   // Number of times CreateContainer was called.
 	SetRestartPolicyCount        atomic.Int32                   // Number of times SetRestartPolicy was called.
 	IsContainerStaleCount        atomic.Int32                   // Number of times IsContainerStale was called.
@@ -85,9 +83,12 @@ type TestData struct {
 	ListContainersCount          atomic.Int32                   // Number of times ListContainers was called.
 	RemoveContainerCount         atomic.Int32                   // Number of times RemoveContainer was called.
 	GetImageDiskUsageCount       atomic.Int32                   // Number of times GetImageDiskUsage was called.
-	ListNetworkDependentsCount   atomic.Int32                   // Number of times ListNetworkDependents was called.
+	ListDependentsCount          atomic.Int32                   // Number of times ListDependents was called.
 	LastCleanup                  bool                           // Last cleanup flag passed to CreateEphemeralOrchestrator.
 }
+
+// createdIDSuffix ends the ID of every container the fake creates.
+const createdIDSuffix = "-recreated"
 
 // recordOperation appends an operation name to OperationOrder for sequencing tests.
 //
@@ -222,28 +223,55 @@ func (client FakeClient) ListLabeledContainers(ctx context.Context, label string
 	return labeled, nil
 }
 
-// ListNetworkDependents returns the NetworkDependents in
-// TestData, or ListNetworkDependentsError.
-func (client FakeClient) ListNetworkDependents(ctx context.Context) ([]*container.Container, error) {
-	client.TestData.ListNetworkDependentsCount.Add(1)
+// ListContainersNamed simulates listing the containers whose name matches a
+// pattern. It lists none, since the fake leaves no container under a
+// temporary name.
+func (client FakeClient) ListContainersNamed(ctx context.Context, _ string) ([]*container.Container, error) {
+	if err := client.checkContextCancellation(ctx); err != nil {
+		return nil, err
+	}
+
+	return nil, nil
+}
+
+// ListDependents returns the Dependents in
+// TestData, or ListDependentsError.
+func (client FakeClient) ListDependents(
+	ctx context.Context,
+	_ []*container.Container,
+) ([]*container.Container, error) {
+	client.TestData.ListDependentsCount.Add(1)
 
 	if err := client.checkContextCancellation(ctx); err != nil {
 		return nil, err
 	}
 
-	if client.TestData.ListNetworkDependentsError != nil {
-		return nil, client.TestData.ListNetworkDependentsError
+	if client.TestData.ListDependentsError != nil {
+		return nil, client.TestData.ListDependentsError
 	}
 
-	return client.TestData.NetworkDependents, nil
+	return client.TestData.Dependents, nil
 }
 
 // StopContainer simulates stopping a container by marking it in the Stopped map.
 // It records the container's ID as stopped, increments the StopContainerCount,
-// and returns nil for simplicity.
+// and returns nil for simplicity. A replacement the fake created stops without
+// counting toward StopContainerCount or the injected stop failures, so those
+// describe the containers a test lists.
 func (client FakeClient) StopContainer(ctx context.Context, c *container.Container, _ time.Duration) error {
-	client.TestData.StopContainerCount.Add(1)
 	client.TestData.recordOperation("StopContainer")
+
+	if strings.HasSuffix(string(c.ID()), createdIDSuffix) {
+		if err := client.checkContextCancellation(ctx); err != nil {
+			return err
+		}
+
+		client.Stopped[string(c.ID())] = true
+
+		return nil
+	}
+
+	client.TestData.StopContainerCount.Add(1)
 
 	if err := client.checkContextCancellation(ctx); err != nil {
 		return err
@@ -288,7 +316,11 @@ func (client FakeClient) IsContainerRunning(c *container.Container) bool {
 // Returns the configured CreateContainerError if set.
 // On success it returns a distinct container ID so callers can distinguish the
 // new instance from the source (required for self-update failure cleanup tests).
-func (client FakeClient) CreateContainer(ctx context.Context, c *container.Container) (container.ContainerID, error) {
+func (client FakeClient) CreateContainer(
+	ctx context.Context,
+	c *container.Container,
+	_ string,
+) (container.ContainerID, error) {
 	client.TestData.CreateContainerCount.Add(1)
 	client.TestData.CreateContainerCtx = ctx
 
@@ -302,7 +334,7 @@ func (client FakeClient) CreateContainer(ctx context.Context, c *container.Conta
 
 	client.TestData.CreateOrder = append(client.TestData.CreateOrder, c.Name())
 
-	newID := container.ContainerID(string(c.ID()) + "-recreated")
+	newID := container.ContainerID(string(c.ID()) + createdIDSuffix)
 	client.TestData.LastCreatedContainerID = newID
 
 	// Register a lookup entry so GetContainer(newID) succeeds for cleanup paths.
@@ -322,64 +354,11 @@ func (client FakeClient) CreateContainer(ctx context.Context, c *container.Conta
 	return newID, nil
 }
 
-// StartContainer simulates starting a container, returning the container's ID.
-// It provides a minimal implementation for testing purposes.
-// Returns the configured StartContainerError if set.
-func (client FakeClient) StartContainer(ctx context.Context, c *container.Container) (container.ContainerID, error) {
-	client.TestData.StartContainerCount.Add(1)
-	client.TestData.recordOperation("StartContainer")
-	client.TestData.LastStartedContainer = c
-
-	if err := client.checkContextCancellation(ctx); err != nil {
-		return "", err
-	}
-
-	if client.TestData.StartContainerError != nil {
-		return "", client.TestData.StartContainerError
-	}
-
-	client.TestData.StartOrder = append(client.TestData.StartOrder, c.Name())
-
-	// Return a distinct ID so handoff verification can distinguish the replacement
-	// instance from the source, matching real Docker create+start behavior.
-	newID := container.ContainerID(string(c.ID()) + "-started")
-	client.TestData.LastStartedContainerID = newID
-
-	if client.TestData.ContainersByID == nil {
-		client.TestData.ContainersByID = make(map[container.ContainerID]*container.Container)
-	}
-
-	if _, exists := client.TestData.ContainersByID[newID]; !exists {
-		// Register as running so ensureContainerRunning accepts the handoff.
-		labels := map[string]string{}
-		if info := c.ContainerInfo(); info != nil && info.Config != nil && info.Config.Labels != nil {
-			for k, v := range info.Config.Labels {
-				labels[k] = v
-			}
-		}
-
-		client.TestData.ContainersByID[newID] = CreateMockContainerWithConfig(
-			string(newID),
-			c.Name(),
-			c.ImageName(),
-			true,
-			false,
-			time.Now(),
-			&dockerContainer.Config{
-				Image:  c.ImageName(),
-				Labels: labels,
-			},
-		)
-	}
-
-	return newID, nil
-}
-
 // StartContainerByID simulates starting a container by its ID directly.
 // It provides a minimal implementation for testing purposes.
 // Returns the configured StartContainerByIDError if set.
 func (client FakeClient) StartContainerByID(ctx context.Context, containerID container.ContainerID) error {
-	client.TestData.StartContainerCount.Add(1)
+	client.TestData.StartContainerByIDCount.Add(1)
 	client.TestData.recordOperation("StartContainerByID")
 	client.TestData.StartContainerByIDCtx = ctx
 
@@ -395,6 +374,8 @@ func (client FakeClient) StartContainerByID(ctx context.Context, containerID con
 	delete(client.Stopped, string(containerID))
 
 	if c, ok := client.TestData.ContainersByID[containerID]; ok {
+		client.TestData.StartOrder = append(client.TestData.StartOrder, c.Name())
+
 		if info := c.ContainerInfo(); info != nil && info.State != nil {
 			info.State.Running = true
 		}
@@ -405,7 +386,7 @@ func (client FakeClient) StartContainerByID(ctx context.Context, containerID con
 
 // RenameContainer simulates renaming a container, incrementing the RenameContainerCount.
 // It returns nil to indicate success without modifying any state.
-func (client FakeClient) RenameContainer(ctx context.Context, _ *container.Container, newName string) error {
+func (client FakeClient) RenameContainer(ctx context.Context, _ container.ContainerID, newName string) error {
 	client.TestData.RenameContainerCount.Add(1)
 	client.TestData.LastRenameTarget = newName
 	client.TestData.RenameTargets = append(client.TestData.RenameTargets, newName)
@@ -493,16 +474,14 @@ func (client FakeClient) ExecuteCommand(
 	_ *container.Container,
 	command string,
 	_ int,
-	uid int,
-	gid int,
+	user string,
 ) (bool, error) {
 	if err := client.checkContextCancellation(ctx); err != nil {
 		return false, err
 	}
 
 	if client.TestData != nil {
-		client.TestData.LastExecUID = uid
-		client.TestData.LastExecGID = gid
+		client.TestData.LastExecUser = user
 	}
 
 	switch command {
@@ -528,6 +507,7 @@ func (client FakeClient) IsContainerStale(
 	ctx context.Context,
 	c *container.Container,
 	_ updateConfig.Policy,
+	_ *auth.Session,
 ) (bool, container.ImageID, string, error) {
 	client.TestData.IsContainerStaleCount.Add(1)
 
@@ -553,8 +533,9 @@ func (client FakeClient) CheckContainerUpdate(
 	ctx context.Context,
 	c *container.Container,
 	policy updateConfig.Policy,
+	session *auth.Session,
 ) (bool, container.ImageID, string, error) {
-	return client.IsContainerStale(ctx, c, policy)
+	return client.IsContainerStale(ctx, c, policy, session)
 }
 
 // GetImageAnnotations returns the annotations configured for an image reference.
@@ -599,6 +580,12 @@ func (client FakeClient) RemoveContainer(ctx context.Context, _ *container.Conta
 	}
 
 	return nil
+}
+
+// RemoveStoppedContainer simulates a removal without force, recorded as
+// RemoveContainer records it.
+func (client FakeClient) RemoveStoppedContainer(ctx context.Context, target *container.Container) error {
+	return client.RemoveContainer(ctx, target)
 }
 
 // CreateEphemeralOrchestrator simulates creating an ephemeral orchestrator container.

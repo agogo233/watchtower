@@ -1,9 +1,11 @@
 package update
 
 import (
+	"context"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,9 +22,14 @@ import (
 
 	composeLabels "github.com/nicholas-fedor/watchtower/internal/compose/labels"
 	"github.com/nicholas-fedor/watchtower/internal/container"
+	"github.com/nicholas-fedor/watchtower/internal/container/filters"
 	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	"github.com/nicholas-fedor/watchtower/internal/git"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
+	registryConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/registry"
+	"github.com/nicholas-fedor/watchtower/internal/testutil/containerfixture"
+	"github.com/nicholas-fedor/watchtower/internal/testutil/modelfixture"
 	"github.com/nicholas-fedor/watchtower/internal/update/implicitrestart"
 	mockUpdate "github.com/nicholas-fedor/watchtower/internal/update/mocks"
 	updateParams "github.com/nicholas-fedor/watchtower/internal/update/params"
@@ -36,6 +43,16 @@ import (
 type sessionBatch struct {
 	sent  []*state.Report // Reports the session sent, in order.
 	ended int             // Times the session ended the batch.
+}
+
+// composeService is a service of the Compose project that
+// staleComposeServices builds a container for.
+type composeService struct {
+	// name names the service and its container.
+	name string
+	// networkMode is the network mode the service's container runs in, such
+	// as container:vpn. Empty means the default.
+	networkMode string
 }
 
 // The hand-written fake must satisfy the update client interface. Nothing else
@@ -52,10 +69,12 @@ func (b *sessionBatch) record(report *state.Report) {
 	b.sent = append(b.sent, report)
 }
 
-// newMockClient returns a client mock that stores no copy files and finds no
-// stopped network dependents. The restart package's tests cover copy files,
-// and TestPlanRestarts_rebinds covers the stopped dependents, so the update
-// tests leave those calls unchecked.
+// newMockClient returns a client mock whose copy file calls succeed without
+// storing anything and whose listings of dependents outside the
+// session and of containers an interrupted update left under a temporary name
+// return nothing. The update tests leave those calls unchecked because copy
+// files and that recovery have their own tests in the restart package, while
+// TestPlanRestarts_rebinds covers those dependents.
 //
 // Parameters:
 //   - t: Test the mock belongs to.
@@ -68,9 +87,35 @@ func newMockClient(t *testing.T) *mockUpdate.MockClient {
 	client := mockUpdate.NewMockClient(t)
 	client.EXPECT().SnapshotCopyFiles(mock.Anything, mock.Anything).Return(nil).Maybe()
 	client.EXPECT().DiscardCopyFiles(mock.Anything).Maybe()
-	client.EXPECT().ListNetworkDependents(mock.Anything).Return(nil, nil).Maybe()
+	client.EXPECT().ListDependents(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	client.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil).Maybe()
 
 	return client
+}
+
+// listContainers returns a container listing for a client mock. It applies the
+// filters it receives, as the client does.
+//
+// Parameters:
+//   - containers: Every container on the host.
+//
+// Returns:
+//   - func(context.Context, ...filters.Filter) ([]*container.Container, error):
+//     The listing, which returns the containers every filter accepts.
+func listContainers(
+	containers ...*container.Container,
+) func(context.Context, ...filters.Filter) ([]*container.Container, error) {
+	return func(_ context.Context, filter ...filters.Filter) ([]*container.Container, error) {
+		listed := make([]*container.Container, 0, len(containers))
+
+		for _, c := range containers {
+			if !slices.ContainsFunc(filter, func(f filters.Filter) bool { return f != nil && !f(c) }) {
+				listed = append(listed, c)
+			}
+		}
+
+		return listed, nil
+	}
 }
 
 // updateImplicitRestart marks the containers that depend on a restarting
@@ -358,7 +403,7 @@ func getComposeMultiHopTestData() *mockUpdate.TestData {
 // depends_on label strings in "service:condition:bool" format.
 func getComposeHyphenatedProjectTestData() *mockUpdate.TestData {
 	// Base service with *explicit container_name* producing a bare runtime name.
-	// Project label present so Links() will emit the project-prefixed form ("download-torrent-base").
+	// The project label makes LabelLinks() emit the project-prefixed form ("download-torrent-base").
 	baseContainer := mockUpdate.CreateMockContainerWithConfig(
 		"base",
 		"/base",
@@ -613,10 +658,10 @@ func gitWatchedTestContainer(t *testing.T, extra map[string]string) (*container.
 	return app, git.New(newTestLogger(t), git.Options{Timeout: 5 * time.Second}), commit
 }
 
-// staleComposeServices returns one Git-watched container per service of the
-// Compose project webstack, whose remote tip is newer than their stamp, after
-// the session's staleness phase has checked and recorded them. The project
-// directory is the repository itself, and the session applies the project
+// staleComposeServices returns one running Git-watched container per service
+// of the Compose project webstack, whose remote tip is newer than their stamp,
+// after the session's staleness phase has checked and recorded them. The
+// session applies the project, whose directory is the repository itself,
 // through applier.
 //
 // Parameters:
@@ -624,7 +669,7 @@ func gitWatchedTestContainer(t *testing.T, extra map[string]string) (*container.
 //   - config: Update parameters for the check.
 //   - progress: Session progress that receives the check results.
 //   - applier: Applier the session runs the Compose apply through.
-//   - services: Names of the services, which also name their containers.
+//   - services: The services, which also name their containers.
 //
 // Returns:
 //   - []*container.Container: The stale containers, in the order of services.
@@ -634,7 +679,7 @@ func staleComposeServices(
 	config updateParams.Params,
 	progress *state.Progress,
 	applier rebuild.Applier,
-	services ...string,
+	services ...composeService,
 ) ([]*container.Container, *rebuild.Session) {
 	t.Helper()
 
@@ -642,19 +687,24 @@ func staleComposeServices(
 
 	members := make([]*container.Container, 0, len(services))
 	for _, service := range services {
-		members = append(members, skipTestContainer(service+"-id", service, map[string]string{
-			labels.GitRepo:                    repoDir,
-			labels.GitRef:                     branch,
-			labels.GitLastCommit:              "0123456789abcdef0123456789abcdef01234567",
-			labels.ComposeDir:                 repoDir,
-			composeLabels.ComposeProjectLabel: "webstack",
-			composeLabels.ComposeServiceLabel: service,
-		}))
+		members = append(members, modelfixture.Container(
+			containerfixture.WithName("/"+service.name),
+			containerfixture.WithID(service.name+"-id"),
+			containerfixture.WithNetworkMode(service.networkMode),
+			containerfixture.WithLabels(map[string]string{
+				labels.GitRepo:                    repoDir,
+				labels.GitRef:                     branch,
+				labels.GitLastCommit:              "0123456789abcdef0123456789abcdef01234567",
+				labels.ComposeDir:                 repoDir,
+				composeLabels.ComposeProjectLabel: "webstack",
+				composeLabels.ComposeServiceLabel: service.name,
+			}),
+		))
 	}
 
 	session := rebuild.NewSession(git.New(newTestLogger(t), git.Options{Timeout: 5 * time.Second}), applier)
 
-	_, err := checkStaleness(newTestLogger(t), t.Context(), newMockClient(t), config, ratelimit.New(),
+	_, err := checkStaleness(newTestLogger(t), t.Context(), newMockClient(t), config, auth.NewSession(registryConfig.Registry{}, ratelimit.New()),
 		session, progress, members)
 	require.NoError(t, err)
 

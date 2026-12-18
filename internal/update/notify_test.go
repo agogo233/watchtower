@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
@@ -24,6 +25,7 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/observability/events"
 	"github.com/nicholas-fedor/watchtower/internal/observability/metrics"
 	"github.com/nicholas-fedor/watchtower/internal/observability/notify/format"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/containerfixture"
@@ -236,8 +238,8 @@ func TestRunUpdatesWithNotifications_StopDuringSessionIsNoFailure(t *testing.T) 
 				app := skipTestContainer("app-id", "app", nil)
 
 				client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{app}, nil).Once()
-				client.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything).RunAndReturn(
-					func(ctx context.Context, _ *container.Container, _ updateConfig.Policy) (bool, container.ImageID, string, error) {
+				client.EXPECT().IsContainerStale(mock.Anything, app, mock.Anything, mock.Anything).RunAndReturn(
+					func(ctx context.Context, _ *container.Container, _ updateConfig.Policy, _ *auth.Session) (bool, container.ImageID, string, error) {
 						stop()
 
 						return false, "", "", ctx.Err()
@@ -743,7 +745,7 @@ func TestRunUpdates(t *testing.T) {
 		t.Run("should not send notifications when notifier is nil", func(t *testing.T) {
 			t.Parallel()
 
-			sendNotifications(newTestLogger(t), nil, nil, false, false, reportfixture.Report())
+			sendNotifications(RunUpdatesWithNotificationsParams{Logger: newTestLogger(t)}, nil, reportfixture.Report())
 		})
 
 		t.Run("should send grouped notification when split is false", func(t *testing.T) {
@@ -755,7 +757,7 @@ func TestRunUpdates(t *testing.T) {
 
 			var batch sessionBatch
 
-			sendNotifications(newTestLogger(t), notifier, batch.record, false, false, report)
+			sendNotifications(RunUpdatesWithNotificationsParams{Logger: newTestLogger(t), Notifier: notifier}, batch.record, report)
 			assert.Len(t, batch.sent, 1)
 		})
 
@@ -772,7 +774,7 @@ func TestRunUpdates(t *testing.T) {
 
 			var batch sessionBatch
 
-			sendNotifications(newTestLogger(t), notifier, batch.record, false, false, report)
+			sendNotifications(RunUpdatesWithNotificationsParams{Logger: newTestLogger(t), Notifier: notifier}, batch.record, report)
 			assert.Empty(t, batch.sent)
 		})
 
@@ -783,7 +785,11 @@ func TestRunUpdates(t *testing.T) {
 
 			var batch sessionBatch
 
-			sendNotifications(newTestLogger(t), notifier, batch.record, true, false, reportfixture.Report())
+			sendNotifications(RunUpdatesWithNotificationsParams{
+				Logger:                       newTestLogger(t),
+				Notifier:                     notifier,
+				NotificationSplitByContainer: true,
+			}, batch.record, reportfixture.Report())
 			assert.Empty(t, batch.sent)
 		})
 	})
@@ -846,7 +852,12 @@ func TestRunUpdates(t *testing.T) {
 
 				var batch sessionBatch
 
-				sendNotifications(newTestLogger(t), notifier, batch.record, true, true, reportfixture.Report(state.UpdatedState))
+				sendNotifications(RunUpdatesWithNotificationsParams{
+					Logger:                       newTestLogger(t),
+					Notifier:                     notifier,
+					NotificationSplitByContainer: true,
+					NotificationReport:           true,
+				}, batch.record, reportfixture.Report(state.UpdatedState))
 				assert.Empty(t, batch.sent)
 			})
 		})
@@ -855,26 +866,17 @@ func TestRunUpdates(t *testing.T) {
 	t.Run("performImageCleanup", func(t *testing.T) {
 		t.Parallel()
 
-		t.Run("should return empty slice when cleanup is disabled", func(t *testing.T) {
+		t.Run("should remove the images it is given", func(t *testing.T) {
 			t.Parallel()
 
 			client := mockUpdate.CreateFakeClient(&mockUpdate.TestData{}, false, false)
-			cleanedImages := performImageCleanup(newTestLogger(t), t.Context(), client, false, []cleanup.RemovedImageInfo{}, time.Minute)
-			assert.Empty(t, cleanedImages)
-		})
-
-		t.Run("should perform cleanup when cleanup is enabled", func(t *testing.T) {
-			t.Parallel()
-
-			client := mockUpdate.CreateFakeClient(&mockUpdate.TestData{}, false, false)
-			cleanedImages := performImageCleanup(newTestLogger(t), t.Context(), client, true, []cleanup.RemovedImageInfo{
+			cleanedImages := performImageCleanup(newTestLogger(t), t.Context(), client, []cleanup.RemovedImageInfo{
 				{
 					ContainerName: "test-container",
 					ImageName:     "test-image:v1.0",
 					ImageID:       container.ImageID("sha256:123"),
 				},
 			}, time.Minute)
-			// The function should return the cleaned images when cleanup is enabled
 			require.Len(t, cleanedImages, 1)
 			assert.Equal(t, "test-container", cleanedImages[0].ContainerName)
 		})
@@ -883,7 +885,7 @@ func TestRunUpdates(t *testing.T) {
 			t.Parallel()
 
 			client := mockUpdate.CreateFakeClient(&mockUpdate.TestData{}, false, false)
-			cleanedImages := performImageCleanup(newTestLogger(t), t.Context(), client, true, []cleanup.RemovedImageInfo{}, time.Minute)
+			cleanedImages := performImageCleanup(newTestLogger(t), t.Context(), client, []cleanup.RemovedImageInfo{}, time.Minute)
 			// Should return a valid slice even with empty input
 			require.NotNil(t, cleanedImages)
 		})
@@ -895,7 +897,7 @@ func TestRunUpdates(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 
-			cleanedImages := performImageCleanup(newTestLogger(t), ctx, client, true, []cleanup.RemovedImageInfo{
+			cleanedImages := performImageCleanup(newTestLogger(t), ctx, client, []cleanup.RemovedImageInfo{
 				{
 					ContainerName: "test-container",
 					ImageName:     "test-image:v1.0",
@@ -1803,8 +1805,9 @@ func Test_newScanMetric(t *testing.T) {
 				state.RestartedState, state.RestartedState, state.RestartedState, state.RestartedState,
 				state.SkippedState,
 				state.FreshState,
+				state.StaleState, state.StaleState, state.StaleState, state.StaleState, state.StaleState,
 			},
-			want: &metrics.Metric{Scanned: 10, Updated: 3, Failed: 2, Restarted: 4, Skipped: 1},
+			want: &metrics.Metric{Scanned: 15, Updated: 3, Failed: 2, Restarted: 4, Skipped: 1, Stale: 5},
 		},
 	}
 
@@ -1812,7 +1815,227 @@ func Test_newScanMetric(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tt.want, newScanMetric(reportfixture.Report(tt.states...)))
+			got := newScanMetric(reportfixture.Report(tt.states...))
+			got.Containers = nil
+
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// Test_newScanMetric_containers checks which containers the metric lists and
+// what it records for each. Of a report with one container in every category,
+// it lists the updated one, then the restarted one, then the failed one. An
+// updated container also has the version labels of its images. A version
+// label or an error longer than 1,024 characters is shortened.
+func Test_newScanMetric_containers(t *testing.T) {
+	t.Parallel()
+
+	// imageID returns a fixture image ID, which is a prefix padded with zeros
+	// to 64 characters.
+	imageID := func(prefix string) string {
+		return prefix + strings.Repeat("0", 64-len(prefix))
+	}
+
+	updated, newImage := reportfixture.Container(0, state.UpdatedState)
+	versions := provenance.ReportMeta{CurrentVersion: strings.Repeat("c", 3000), LatestVersion: strings.Repeat("x", 3000)}
+
+	// A container whose update failed with an error of 3,000 characters.
+	log := newTestLogger(t)
+	failed, failedImage := reportfixture.Container(0, state.FailedState)
+	longError := state.Progress{}
+	longError.AddScanned(log, failed, failedImage, updateParams.Params{})
+	longError.UpdateFailed(log, map[container.ContainerID]error{failed.ID(): errors.New(strings.Repeat("e", 3000))})
+
+	tests := []struct {
+		name   string
+		report *state.Report
+		want   []metrics.ContainerOutcome
+	}{
+		{
+			name: "one container in every category",
+			report: reportfixture.Report(
+				state.FailedState, state.SkippedState, state.RestartedState,
+				state.FreshState, state.UpdatedState, state.StaleState,
+			),
+			want: []metrics.ContainerOutcome{
+				{
+					Name:          "updt1",
+					Image:         "mock/updt1:latest",
+					ImageID:       imageID("01d11"),
+					LatestImageID: imageID("d0a11"),
+					State:         "Updated",
+				},
+				{
+					Name:          "rstr1",
+					Image:         "mock/rstr1:latest",
+					ImageID:       imageID("01d51"),
+					LatestImageID: imageID("01d51"),
+					State:         "Restarted",
+				},
+				{
+					Name:          "fail1",
+					Image:         "mock/fail1:latest",
+					ImageID:       imageID("01d21"),
+					LatestImageID: imageID("d0a21"),
+					State:         "Failed",
+					Error:         "accidentally the whole container",
+				},
+			},
+		},
+		{
+			name:   "updated container with long version labels",
+			report: reportfixture.UpdatedReport(updated, newImage, versions),
+			want: []metrics.ContainerOutcome{{
+				Name:                "updt1",
+				Image:               "mock/updt1:latest",
+				ImageID:             imageID("01d11"),
+				LatestImageID:       imageID("d0a11"),
+				State:               "Updated",
+				CurrentImageVersion: strings.Repeat("c", 511) + "\u2026" + strings.Repeat("c", 512),
+				LatestImageVersion:  strings.Repeat("x", 511) + "\u2026" + strings.Repeat("x", 512),
+			}},
+		},
+		{
+			name:   "failed container with a long error",
+			report: longError.Report(log),
+			want: []metrics.ContainerOutcome{{
+				Name:          "fail1",
+				Image:         "mock/fail1:latest",
+				ImageID:       imageID("01d21"),
+				LatestImageID: imageID("d0a21"),
+				State:         "Failed",
+				Error:         strings.Repeat("e", 511) + "\u2026" + strings.Repeat("e", 512),
+			}},
+		},
+		{name: "no changed container", report: reportfixture.Report(state.FreshState, state.StaleState), want: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, newScanMetric(tt.report).Containers)
+		})
+	}
+}
+
+// Test_newScanMetric_copiesText checks that the metric's error and version
+// labels are copies, stored apart from the report's text. A short part of a
+// long original would otherwise stop the original from being freed while the
+// history has the metric.
+func Test_newScanMetric_copiesText(t *testing.T) {
+	t.Parallel()
+
+	updated, newImage := reportfixture.Container(0, state.UpdatedState)
+	versions := provenance.ReportMeta{CurrentVersion: "1.0.0", LatestVersion: "1.1.0"}
+
+	report := reportfixture.UpdatedReport(updated, newImage, versions)
+	status := report.Updated()[0]
+	outcome := newScanMetric(report).Containers[0]
+
+	assert.Equal(t, "1.0.0", outcome.CurrentImageVersion)
+	assert.NotSame(t, unsafe.StringData(status.CurrentImageVersion()), unsafe.StringData(outcome.CurrentImageVersion))
+	assert.Equal(t, "1.1.0", outcome.LatestImageVersion)
+	assert.NotSame(t, unsafe.StringData(status.LatestImageVersion()), unsafe.StringData(outcome.LatestImageVersion))
+
+	failedReport := reportfixture.Report(state.FailedState)
+	failedStatus := failedReport.Failed()[0]
+	failedOutcome := newScanMetric(failedReport).Containers[0]
+
+	assert.Equal(t, "accidentally the whole container", failedOutcome.Error)
+	assert.NotSame(t, unsafe.StringData(failedStatus.Error()), unsafe.StringData(failedOutcome.Error))
+}
+
+// TestNeedsNotification verifies which sessions have a container that needs a
+// notification of its own, which are the containers that split notifications
+// cover. Neither a stale container that Watchtower would have updated nor a
+// container skipped for a reason other than its cooldown needs one.
+func TestNeedsNotification(t *testing.T) {
+	t.Parallel()
+
+	log := newTestLogger(t)
+
+	inCooldown := state.Progress{}
+	cooling, _ := reportfixture.Container(0, state.SkippedState)
+	inCooldown.AddSkipped(log, cooling, errors.New("in cooldown"), updateParams.Params{})
+	inCooldown.SetCooldownInfo(log, cooling.ID(), "1 hour", "24 hours", "23 hours", time.Now().Add(23*time.Hour))
+
+	// A stale container that Watchtower would have updated, such as a
+	// skipped self-update.
+	notMonitorOnly := state.Progress{}
+	stale, newImage := reportfixture.Container(0, state.StaleState)
+	notMonitorOnly.AddScanned(log, stale, newImage, updateParams.Params{})
+
+	staleReport := notMonitorOnly.Report(log)
+	require.Len(t, staleReport.Stale(), 1)
+
+	tests := []struct {
+		report *state.Report
+		name   string
+		want   bool
+	}{
+		{name: "updated container", report: reportfixture.Report(state.UpdatedState, state.FreshState), want: true},
+		{name: "restarted container", report: reportfixture.Report(state.RestartedState, state.FreshState), want: true},
+		{name: "failed container", report: reportfixture.Report(state.FailedState, state.FreshState), want: true},
+		{name: "monitor-only stale container", report: reportfixture.Report(state.StaleState, state.FreshState), want: true},
+		{name: "container in its update cooldown", report: inCooldown.Report(log), want: true},
+		{name: "fresh containers", report: reportfixture.Report(state.FreshState, state.FreshState), want: false},
+		{name: "skipped container", report: reportfixture.Report(state.SkippedState, state.FreshState), want: false},
+		{name: "stale container that is not monitor-only", report: staleReport, want: false},
+		{name: "empty session", report: reportfixture.Report(), want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, needsNotification(tt.report))
+		})
+	}
+}
+
+// TestSendNotifications_ReportSkipUnchanged verifies that the
+// notification-report-skip-unchanged configuration option skips the grouped
+// report of a session in which no container needs a notification of its own.
+// The mock notifier fails the test on a call the case does not expect.
+func TestSendNotifications_ReportSkipUnchanged(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		report        *state.Report
+		name          string
+		skipUnchanged bool
+		wantSent      bool
+	}{
+		{name: "unchanged session", report: reportfixture.Report(state.FreshState), skipUnchanged: true, wantSent: false},
+		{name: "session with an updated container", report: reportfixture.Report(state.UpdatedState), skipUnchanged: true, wantSent: true},
+		{name: "unchanged session without the option", report: reportfixture.Report(state.FreshState), skipUnchanged: false, wantSent: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			notifier := mockUpdate.NewMockNotifier(t)
+			if tt.wantSent {
+				notifier.EXPECT().ShouldSendNotification(tt.report).Return(true)
+			}
+
+			var batch sessionBatch
+
+			sendNotifications(RunUpdatesWithNotificationsParams{
+				Logger:                          newTestLogger(t),
+				Notifier:                        notifier,
+				NotificationReport:              true,
+				NotificationReportSkipUnchanged: tt.skipUnchanged,
+			}, batch.record, tt.report)
+
+			if tt.wantSent {
+				assert.Equal(t, []*state.Report{tt.report}, batch.sent)
+			} else {
+				assert.Empty(t, batch.sent)
+			}
 		})
 	}
 }

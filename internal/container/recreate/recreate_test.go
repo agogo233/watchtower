@@ -45,18 +45,16 @@ func WithCPUSettings(nanoCPUs, cpuShares, cpuQuota, cpuPeriod int64, cpusetCpus,
 	}
 }
 
-// expectCreateAndRename expects the target container to be created as
-// testTargetID and renamed to the source container's name.
+// expectCreate expects a create under the name of the source container that
+// returns testTargetID.
 //
 // Parameters:
 //   - api: Mocked Docker API.
 //   - source: Source container whose name the target takes.
-func expectCreateAndRename(api *mockContainer.MockAPIClient, source *container.Container) {
-	api.EXPECT().ContainerCreate(mock.Anything, mock.Anything).
-		Return(dockerClient.ContainerCreateResult{ID: testTargetID}, nil).Once()
-	api.EXPECT().
-		ContainerRename(mock.Anything, testTargetID, dockerClient.ContainerRenameOptions{NewName: source.Name()}).
-		Return(dockerClient.ContainerRenameResult{}, nil).Once()
+func expectCreate(api *mockContainer.MockAPIClient, source *container.Container) {
+	api.EXPECT().ContainerCreate(mock.Anything, mock.MatchedBy(func(options dockerClient.ContainerCreateOptions) bool {
+		return options.Name == source.Name()
+	})).Return(dockerClient.ContainerCreateResult{ID: testTargetID}, nil).Once()
 }
 
 // TestHandleCPUSettings verifies how each CPU copy mode carries CPU settings
@@ -178,12 +176,9 @@ func TestCreateTargetContainer(t *testing.T) {
 				return dockerClient.ContainerCreateResult{ID: testTargetID}, nil
 			},
 		).Once()
-		api.EXPECT().
-			ContainerRename(mock.Anything, testTargetID, dockerClient.ContainerRenameOptions{NewName: source.Name()}).
-			Return(dockerClient.ContainerRenameResult{}, nil).Once()
 
 		newID, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.44"),
-			"1.44", true, "auto", false,
+			"1.44", source.Name(), true, "auto", false,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, container.ContainerID(testTargetID), newID)
@@ -197,10 +192,10 @@ func TestCreateTargetContainer(t *testing.T) {
 		log, logOutput := logcapture.New(zerolog.DebugLevel)
 		source := newRunningSource()
 		api := mockContainer.NewMockAPIClient(t)
-		expectCreateAndRename(api, source)
+		expectCreate(api, source)
 
 		newID, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.44"),
-			"1.44", false, "auto", false,
+			"1.44", source.Name(), false, "auto", false,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, container.ContainerID(testTargetID), newID)
@@ -214,47 +209,60 @@ func TestCreateTargetContainer(t *testing.T) {
 		log, logOutput := logcapture.New(zerolog.DebugLevel)
 		source := newRunningSource()
 		api := mockContainer.NewMockAPIClient(t)
-		expectCreateAndRename(api, source)
+		expectCreate(api, source)
 
 		newID, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.44"),
-			"1.44", false, "auto", false,
+			"1.44", source.Name(), false, "auto", false,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, container.ContainerID(testTargetID), newID)
 		assert.Contains(t, logOutput.String(),
 			"Using full network config for API version >= 1.44 or single network")
 	})
-	// An ordinary recreation of a container rebound earlier mounts its kept
-	// volumes anonymously again.
-	t.Run("should keep a rebound container's image and anonymous volumes", func(t *testing.T) {
+	// A rebound container and a linked restart both keep their image and
+	// anonymous volumes, since neither is an update. An ordinary recreation of
+	// a container that kept its volumes earlier mounts them anonymously again.
+	t.Run("should keep the image and anonymous volumes of a container recreated for another container", func(t *testing.T) {
 		t.Parallel()
 
 		tests := []struct {
 			name      string
 			rebinding bool
-			image     string
+			linked    bool
+			// keeps reports whether the recreation keeps the image and the
+			// anonymous volumes.
+			keeps bool
+			image string
 			// label is the Zodiac original-image label, empty for none.
 			label string
-			// recorded reports whether an earlier rebind kept the volume
-			// by name.
+			// recorded reports whether an earlier recreation kept the
+			// volume by name.
 			recorded bool
 			binds    []string
 		}{
 			{
 				name:      "rebound container",
 				rebinding: true,
+				keeps:     true,
 				image:     "sha256:running",
 				label:     "example/app:latest",
 				binds:     []string{"anonymous-data:/data:nocopy"},
 			},
-			{name: "other container", rebinding: false, image: "example/app:latest", label: "", binds: nil},
 			{
-				name:      "container rebound earlier",
-				rebinding: false,
-				recorded:  true,
-				image:     "example/app:latest",
-				label:     "",
-				binds:     []string{},
+				name:   "linked restart",
+				linked: true,
+				keeps:  true,
+				image:  "sha256:running",
+				label:  "example/app:latest",
+				binds:  []string{"anonymous-data:/data:nocopy"},
+			},
+			{name: "other container", image: "example/app:latest", label: "", binds: nil},
+			{
+				name:     "container that kept its volumes earlier",
+				recorded: true,
+				image:    "example/app:latest",
+				label:    "",
+				binds:    []string{},
 			},
 		}
 
@@ -281,11 +289,12 @@ func TestCreateTargetContainer(t *testing.T) {
 				log, _ := logcapture.New(zerolog.DebugLevel)
 				source := modelfixture.Container(updates...)
 				source.SetRebinding(tt.rebinding)
+				source.SetLinkedToRestarting(tt.linked)
 
-				// The strict mock fails when a container that is not rebound
-				// inspects its image reference.
+				// The strict mock fails when a container that does not keep
+				// its image inspects its image reference.
 				api := mockContainer.NewMockAPIClient(t)
-				if tt.rebinding {
+				if tt.keeps {
 					api.EXPECT().ImageInspect(mock.Anything, "example/app:latest").
 						Return(dockerClient.ImageInspectResult{ID: "sha256:newer"}, nil).Once()
 				}
@@ -299,12 +308,9 @@ func TestCreateTargetContainer(t *testing.T) {
 						return dockerClient.ContainerCreateResult{ID: testTargetID}, nil
 					},
 				).Once()
-				api.EXPECT().
-					ContainerRename(mock.Anything, testTargetID, dockerClient.ContainerRenameOptions{NewName: source.Name()}).
-					Return(dockerClient.ContainerRenameResult{}, nil).Once()
 
 				_, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.44"),
-					"1.44", false, "auto", false,
+					"1.44", source.Name(), false, "auto", false,
 				)
 				require.NoError(t, err)
 				require.NotNil(t, created.Config)
@@ -312,7 +318,7 @@ func TestCreateTargetContainer(t *testing.T) {
 				assert.Equal(t, tt.image, created.Config.Image)
 				assert.Equal(t, tt.label, created.Config.Labels[labels.ZodiacOriginalImage])
 				assert.Equal(t, tt.binds, created.HostConfig.Binds)
-				assert.Equal(t, tt.rebinding, created.Config.Labels[labels.KeptVolumes] != "")
+				assert.Equal(t, tt.keeps, created.Config.Labels[labels.KeptVolumes] != "")
 			})
 		}
 	})
@@ -326,7 +332,7 @@ func TestCreateTargetContainer(t *testing.T) {
 			Return(dockerClient.ContainerCreateResult{}, errors.New("create failed")).Once()
 
 		newID, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.44"),
-			"1.44", false, "auto", false,
+			"1.44", source.Name(), false, "auto", false,
 		)
 		assert.Empty(t, newID)
 		require.ErrorContains(t, err, "create failed")
@@ -338,10 +344,10 @@ func TestCreateTargetContainer(t *testing.T) {
 		log, logOutput := logcapture.New(zerolog.DebugLevel)
 		source := newRunningSource()
 		api := mockContainer.NewMockAPIClient(t)
-		expectCreateAndRename(api, source)
+		expectCreate(api, source)
 
 		newID, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.44"),
-			"1.44", false, "auto", false,
+			"1.44", source.Name(), false, "auto", false,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, container.ContainerID(testTargetID), newID)
@@ -357,7 +363,7 @@ func TestCreateTargetContainer(t *testing.T) {
 			Return(dockerClient.ContainerCreateResult{}, cerrdefs.ErrConflict).Once()
 
 		newID, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.44"),
-			"1.44", false, "auto", false,
+			"1.44", source.Name(), false, "auto", false,
 		)
 		assert.Empty(t, newID)
 		require.ErrorContains(t, err, "failed to create container")
@@ -375,7 +381,7 @@ func TestCreateTargetContainer(t *testing.T) {
 			Return(dockerClient.ContainerCreateResult{}, cerrdefs.ErrInvalidArgument).Once()
 
 		newID, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.44"),
-			"1.44", false, "auto", false,
+			"1.44", source.Name(), false, "auto", false,
 		)
 		assert.Empty(t, newID)
 		require.ErrorContains(t, err, "failed to create container")
@@ -386,13 +392,13 @@ func TestCreateTargetContainer(t *testing.T) {
 		log, logOutput := logcapture.New(zerolog.DebugLevel)
 		source := newMultiNetworkSource()
 		api := mockContainer.NewMockAPIClient(t)
-		expectCreateAndRename(api, source)
+		expectCreate(api, source)
 		api.EXPECT().NetworkConnect(mock.Anything, mock.Anything, mock.MatchedBy(
 			func(options dockerClient.NetworkConnectOptions) bool { return options.Container == testTargetID },
 		)).Return(dockerClient.NetworkConnectResult{}, nil).Once()
 
 		newID, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.23"),
-			"1.23", false, "auto", false,
+			"1.23", source.Name(), false, "auto", false,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, container.ContainerID(testTargetID), newID)
@@ -406,13 +412,13 @@ func TestCreateTargetContainer(t *testing.T) {
 		log, logOutput := logcapture.New(zerolog.DebugLevel)
 		source := newMultiNetworkSource()
 		api := mockContainer.NewMockAPIClient(t)
-		expectCreateAndRename(api, source)
+		expectCreate(api, source)
 		api.EXPECT().NetworkConnect(mock.Anything, mock.Anything, mock.Anything).
 			Return(dockerClient.NetworkConnectResult{}, errors.New("network connect failed")).Once()
 		expectForceRemove(api)
 
 		newID, err := CreateTarget(log, t.Context(), api, source, network.FromContainer(log, source, "1.23"),
-			"1.23", false, "auto", false,
+			"1.23", source.Name(), false, "auto", false,
 		)
 		assert.Empty(t, newID)
 		require.ErrorContains(t, err, "network connect failed")
@@ -420,28 +426,6 @@ func TestCreateTargetContainer(t *testing.T) {
 	})
 	t.Run("Context Propagation for Cleanup", func(t *testing.T) {
 		t.Parallel()
-
-		t.Run("should perform cleanup with non-canceled context after rename failure", func(t *testing.T) {
-			t.Parallel()
-
-			ctx, cancel := context.WithCancel(t.Context())
-			cancel()
-
-			log, _ := logcapture.New(zerolog.DebugLevel)
-			source := newRunningSource()
-			api := mockContainer.NewMockAPIClient(t)
-			api.EXPECT().ContainerCreate(mock.Anything, mock.Anything).
-				Return(dockerClient.ContainerCreateResult{ID: testTargetID}, nil).Once()
-			api.EXPECT().ContainerRename(mock.Anything, testTargetID, mock.Anything).
-				Return(dockerClient.ContainerRenameResult{}, errors.New("rename failed")).Once()
-			expectForceRemove(api)
-
-			newID, err := CreateTarget(log, ctx, api, source, network.FromContainer(log, source, "1.44"),
-				"1.44", false, "auto", false,
-			)
-			assert.Empty(t, newID)
-			require.ErrorContains(t, err, "rename failed")
-		})
 
 		t.Run("should perform cleanup with non-canceled context after network attachment failure", func(t *testing.T) {
 			t.Parallel()
@@ -452,13 +436,13 @@ func TestCreateTargetContainer(t *testing.T) {
 			log, _ := logcapture.New(zerolog.DebugLevel)
 			source := newMultiNetworkSource()
 			api := mockContainer.NewMockAPIClient(t)
-			expectCreateAndRename(api, source)
+			expectCreate(api, source)
 			api.EXPECT().NetworkConnect(mock.Anything, mock.Anything, mock.Anything).
 				Return(dockerClient.NetworkConnectResult{}, errors.New("network connect failed")).Once()
 			expectForceRemove(api)
 
 			newID, err := CreateTarget(log, ctx, api, source, network.FromContainer(log, source, "1.23"),
-				"1.23", false, "auto", false,
+				"1.23", source.Name(), false, "auto", false,
 			)
 			assert.Empty(t, newID)
 			require.ErrorContains(t, err, "network connect failed")
@@ -576,7 +560,7 @@ func TestSyncComposeImageLabel(t *testing.T) {
 		inspected []string
 	}
 
-	// newLabelAPI returns a labelAPI that creates and renames any target
+	// newLabelAPI returns a labelAPI that creates any target
 	// container and serves the old and new images, with their manifests
 	// when the inspect asks for them. inspectErr, when set, fails every
 	// image inspect instead.
@@ -622,8 +606,6 @@ func TestSyncComposeImageLabel(t *testing.T) {
 				return dockerClient.ContainerCreateResult{ID: testTargetID}, nil
 			},
 		)
-		api.EXPECT().ContainerRename(mock.Anything, testTargetID, mock.Anything).
-			Return(dockerClient.ContainerRenameResult{}, nil)
 
 		return api
 	}
@@ -636,7 +618,7 @@ func TestSyncComposeImageLabel(t *testing.T) {
 		networkConfig := &dockerNetwork.NetworkingConfig{EndpointsConfig: map[string]*dockerNetwork.EndpointSettings{}}
 
 		_, err := CreateTarget(log, t.Context(), api, source, networkConfig,
-			clientVersion, false, "auto", false,
+			clientVersion, source.Name(), false, "auto", false,
 		)
 		require.NoError(t, err)
 		require.NotNil(t, api.created)
@@ -908,7 +890,14 @@ func TestKeepAnonymousVolumes(t *testing.T) {
 
 	// A later recreation that does not keep them declares each volume as
 	// the source container did, so it gets a new anonymous volume there.
-	restoreAnonymousVolumes(log, config, hostConfig)
+	recreated := modelfixture.Container(
+		containerfixture.WithLabels(config.Labels),
+		containerfixture.WithBinds(hostConfig.Binds),
+		containerfixture.WithMounts(hostConfig.Mounts),
+		containerfixture.WithInspectMounts(source.ContainerInfo().Mounts),
+	)
+
+	restoreAnonymousVolumes(log, recreated, config, hostConfig)
 
 	assert.Equal(t, source.GetCreateHostConfig().Binds, hostConfig.Binds)
 	assert.Equal(t, source.GetCreateHostConfig().Mounts, hostConfig.Mounts)
@@ -928,16 +917,24 @@ func TestRestoreAnonymousVolumes(t *testing.T) {
 	t.Run("leaves binds and mounts that name other volumes", func(t *testing.T) {
 		t.Parallel()
 
-		config := &dockerContainer.Config{Labels: map[string]string{
+		source := modelfixture.Container(containerfixture.WithLabels(map[string]string{
 			labels.KeptVolumes: `[{"destination": "/data", "volume": "anonymous-data", "form": "bind"},
 				{"destination": "/cache", "volume": "anonymous-cache", "form": "mount", "noCopy": true}]`,
-		}}
+		}), containerfixture.WithBinds([]string{"anonymous-data:/data:nocopy"}),
+			containerfixture.WithMounts([]dockerMount.Mount{
+				{Type: dockerMount.TypeVolume, Source: "anonymous-cache", Target: "/cache"},
+			}),
+			containerfixture.WithInspectMounts([]dockerContainer.MountPoint{
+				{Type: dockerMount.TypeVolume, Name: "anonymous-data", Destination: "/data"},
+				{Type: dockerMount.TypeVolume, Name: "anonymous-cache", Destination: "/cache"},
+			}))
+		config := source.GetCreateConfig()
 		hostConfig := &dockerContainer.HostConfig{
 			Binds:  []string{"user-data:/data", "config:/config"},
 			Mounts: []dockerMount.Mount{{Type: dockerMount.TypeVolume, Source: "anonymous-cache", Target: "/cache"}},
 		}
 
-		restoreAnonymousVolumes(log, config, hostConfig)
+		restoreAnonymousVolumes(log, source, config, hostConfig)
 
 		assert.Equal(t, []string{"user-data:/data", "config:/config"}, hostConfig.Binds)
 		assert.Equal(t, []dockerMount.Mount{{
@@ -951,10 +948,11 @@ func TestRestoreAnonymousVolumes(t *testing.T) {
 	t.Run("unreadable record", func(t *testing.T) {
 		t.Parallel()
 
-		config := &dockerContainer.Config{Labels: map[string]string{labels.KeptVolumes: "not json"}}
+		source := modelfixture.Container(containerfixture.WithLabels(map[string]string{labels.KeptVolumes: "not json"}))
+		config := source.GetCreateConfig()
 		hostConfig := &dockerContainer.HostConfig{Binds: []string{"anonymous-data:/data:nocopy"}}
 
-		restoreAnonymousVolumes(log, config, hostConfig)
+		restoreAnonymousVolumes(log, source, config, hostConfig)
 
 		assert.Equal(t, []string{"anonymous-data:/data:nocopy"}, hostConfig.Binds)
 		assert.Empty(t, config.Labels)

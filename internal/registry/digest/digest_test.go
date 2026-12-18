@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	dockerImage "github.com/moby/moby/api/types/image"
+
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	"github.com/nicholas-fedor/watchtower/internal/meta"
@@ -71,6 +73,9 @@ const testRepoDigest = "ghcr.io/k6io/operator@" + testDigestHash
 // testLocalDigest is the digest of the image the local-only tests run, which
 // is also its image ID.
 const testLocalDigest = "sha256:80f07677bee57274a48929d0688bf0cfabe5e83f06f2f152dab4076445d6ab35"
+
+// testRegistryAuth is the Docker API encoding of the credentials user:secret.
+const testRegistryAuth = "eyJ1c2VybmFtZSI6InVzZXIiLCJwYXNzd29yZCI6InNlY3JldCJ9"
 
 // testIndexBody is an OCI image index without a top-level digest field.
 const testIndexBody = `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[` +
@@ -256,7 +261,7 @@ func fetchWithGet(
 ) (string, error) {
 	t.Helper()
 
-	lookup, release, err := newDigestLookup(newTestLogger(t), ctx, c, registryAuth, settings, ratelimit.New(), "", endpoints)
+	lookup, release, err := newDigestLookup(newTestLogger(t), ctx, c, registryAuth, auth.NewSession(settings, ratelimit.New()), "", endpoints)
 	if err != nil {
 		return "", err
 	}
@@ -410,6 +415,27 @@ func refusedProbeHandlers(t *testing.T, path string) []http.HandlerFunc {
 	return []http.HandlerFunc{
 		anonymousRegistryHandler(t),
 		manifestHandler(t, http.MethodHead, path, http.StatusUnauthorized, unauthorizedChallenge("insufficient_scope")),
+	}
+}
+
+// deniedProbeHandlers returns the handlers of an anonymous registry that
+// answers the HEAD and GET manifest requests with a 401.
+//
+// Parameters:
+//   - t: Test that receives verification failures.
+//   - path: Manifest path of the probed image.
+//   - challenge: Headers of each 401 response.
+//
+// Returns:
+//   - []http.HandlerFunc: Handlers for the probe's four requests.
+func deniedProbeHandlers(t *testing.T, path string, challenge http.Header) []http.HandlerFunc {
+	t.Helper()
+
+	return []http.HandlerFunc{
+		anonymousRegistryHandler(t),
+		manifestHandler(t, http.MethodHead, path, http.StatusUnauthorized, challenge),
+		anonymousRegistryHandler(t),
+		manifestHandler(t, http.MethodGet, path, http.StatusUnauthorized, challenge),
 	}
 }
 
@@ -670,10 +696,11 @@ func TestFormatDigest(t *testing.T) {
 	}
 }
 
-// TestCompareDigest verifies digest comparison for containers without image
-// info, locally built images, and anonymous registries that answer the HEAD
-// request or only a GET request.
-func TestCompareDigest(t *testing.T) {
+// TestCompareDigestWithRemote_match verifies digest comparison against
+// anonymous registries that answer the HEAD request or only a GET request.
+// It also covers containers without image info and images without repo
+// digests.
+func TestCompareDigestWithRemote_match(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -698,9 +725,17 @@ func TestCompareDigest(t *testing.T) {
 			wantErr:   errMissingImageInfo,
 		},
 		{
-			name:      "returns true for locally built image with empty RepoDigests",
-			container: newRegistryContainer("local-image:latest"),
-			expected:  true,
+			name:      "image without repo digests never matches the registry digest",
+			container: newRegistryContainer("registry.example.com/myapp:latest"),
+			handlers: func(t *testing.T) []http.HandlerFunc {
+				t.Helper()
+
+				return []http.HandlerFunc{
+					anonymousRegistryHandler(t),
+					manifestHandler(t, http.MethodHead, manifestPath, http.StatusOK, digestHeader(localHash)),
+				}
+			},
+			expected: false,
 		},
 		{
 			name:      "matching digests via HEAD request",
@@ -756,8 +791,8 @@ func TestCompareDigest(t *testing.T) {
 				server.AppendHandlers(tt.handlers(t)...)
 			}
 
-			got, err := CompareDigest(newTestLogger(t), context.Background(),
-				tt.container, "", registryConfig.Registry{}, ratelimit.New(), server.URL())
+			got, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
+				tt.container, "", auth.NewSession(registryConfig.Registry{}, ratelimit.New()), server.URL())
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 			} else {
@@ -769,9 +804,10 @@ func TestCompareDigest(t *testing.T) {
 	}
 }
 
-// TestCompareDigest_StubRegistry verifies digest comparison against a plain HTTP
-// registry, from the /v2/ challenge through the manifest HEAD request.
-func TestCompareDigest_StubRegistry(t *testing.T) {
+// TestCompareDigestWithRemote_stubRegistry verifies digest comparison against
+// a plain HTTP registry, from the /v2/ challenge through the manifest HEAD
+// request.
+func TestCompareDigestWithRemote_stubRegistry(t *testing.T) {
 	t.Parallel()
 
 	const manifestPath = "/v2/test/image/manifests/latest"
@@ -958,10 +994,12 @@ func TestCompareDigest_StubRegistry(t *testing.T) {
 			server := httpstub.New(t)
 			server.AppendHandlers(tt.handlers(t, server.Addr())...)
 
-			c := newRegistryContainer(server.Addr()+"/test/image:latest", testRepoDigest)
+			// The image's repo digest is for the stub's repository, so a missing
+			// tag is not a local build.
+			c := newRegistryContainer(server.Addr()+"/test/image:latest", server.Addr()+"/test/image@"+testDigestHash)
 
-			got, err := CompareDigest(newTestLogger(t), context.Background(),
-				c, "token", registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+			got, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
+				c, "token", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
 			if tt.errContains != "" {
 				require.ErrorContains(t, err, tt.errContains)
 			} else {
@@ -977,12 +1015,12 @@ func TestCompareDigest_StubRegistry(t *testing.T) {
 	}
 }
 
-// TestCompareDigest_HashesManifestWithoutDigestHeader verifies that when a
-// registry sends no digest on HEAD or GET, the comparison uses the sha256 of
-// the manifest list it serves, so an image pulled from that list matches. A
-// HEAD response whose digest header is missing or has no hash triggers the GET
-// fallback.
-func TestCompareDigest_HashesManifestWithoutDigestHeader(t *testing.T) {
+// TestCompareDigestWithRemote_hashesManifestWithoutDigestHeader verifies that
+// when a registry doesn't send a digest on HEAD or GET, the comparison uses the
+// sha256 of the manifest list it serves, so an image pulled from that list
+// matches. A HEAD response whose digest header is missing or has no hash
+// triggers the GET fallback.
+func TestCompareDigestWithRemote_hashesManifestWithoutDigestHeader(t *testing.T) {
 	t.Parallel()
 
 	const manifestPath = "/v2/test/image/manifests/latest"
@@ -1020,7 +1058,7 @@ func TestCompareDigest_HashesManifestWithoutDigestHeader(t *testing.T) {
 			)
 
 			match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), t.Context(),
-				c, "token", registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+				c, "token", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
 			require.NoError(t, err)
 			assert.True(t, match)
 			assert.Equal(t, "sha256:"+sha256Hex(testManifestListBody), remoteDigest)
@@ -1202,6 +1240,38 @@ func TestDigestLookup_fetch_mirrorFailure(t *testing.T) {
 	}
 }
 
+// TestDigestLookup_fetch_mirrorSameHostRedirect verifies that a mirror whose
+// challenge redirects within the mirror gets the manifest request with the
+// mirror's own scheme. The mirror serves plain HTTP while the registry
+// configuration specifies HTTPS.
+func TestDigestLookup_fetch_mirrorSameHostRedirect(t *testing.T) {
+	t.Parallel()
+
+	const manifestPath = "/v2/test/image/manifests/latest"
+
+	registry := httpstub.New(t)
+	mirror := httpstub.New(t)
+	mirror.AppendHandlers(
+		httpstub.CombineHandlers(
+			httpstub.VerifyRequest(t, http.MethodGet, httpstub.Path("/v2/")),
+			httpstub.RespondWith(http.StatusFound, "", http.Header{"Location": {"/v2/challenge"}}),
+		),
+		httpstub.CombineHandlers(
+			httpstub.VerifyRequest(t, http.MethodGet, httpstub.Path("/v2/challenge")),
+			httpstub.RespondWith(http.StatusOK, "", nil),
+		),
+		manifestHandler(t, http.MethodGet, manifestPath, http.StatusOK, digestHeader(testDigestHash)),
+	)
+
+	c := newRegistryContainer(registry.Addr()+"/test/image:latest", testRepoDigest)
+
+	got, err := fetchWithGet(t.Context(), t,
+		c, "", registryConfig.Registry{}, "http://"+mirror.Addr())
+	require.NoError(t, err)
+	assert.Equal(t, NormalizeDigest(newTestLogger(t), testDigestHash), got)
+	assert.Empty(t, registry.ReceivedRequests(), "the registry received a request")
+}
+
 // TestDigestLookup_fetch_redirectHostFailure verifies that a manifest request
 // the registry's redirect host refuses is retried once on the image registry,
 // whose response determines the result.
@@ -1271,10 +1341,66 @@ func TestDigestLookup_fetch_redirectHostFailure(t *testing.T) {
 	}
 }
 
-// TestCompareDigest_RedirectedChallenge verifies that when the registry
-// redirects the /v2/ challenge to another host, the digest is compared with a
-// HEAD request to that host.
-func TestCompareDigest_RedirectedChallenge(t *testing.T) {
+// TestDigestLookup_fetch_httpRedirectHost verifies that when an HTTPS registry
+// redirects its challenge request to a plain HTTP host, the manifest request
+// goes to that host over HTTP and a retry on the registry uses HTTPS.
+func TestDigestLookup_fetch_httpRedirectHost(t *testing.T) {
+	t.Parallel()
+
+	const manifestPath = "/v2/test/image/manifests/latest"
+
+	tests := []struct {
+		name string
+		// redirectStatus is the status code of the redirect host's response to
+		// the manifest request.
+		redirectStatus int
+		// retried reports whether the lookup retries the manifest request on
+		// the registry.
+		retried bool
+	}{
+		{name: "the redirect host serves the manifest", redirectStatus: http.StatusOK},
+		{name: "the registry serves the retry", redirectStatus: http.StatusNotFound, retried: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			registry := httpstub.NewTLS(t)
+			redirectHost := httpstub.New(t)
+
+			registry.AppendHandlers(challengeRedirectHandler(t, redirectHost.Addr()))
+			redirectHost.AppendHandlers(append(
+				bearerChallengeHandlers(t, redirectHost.Addr(), "repository:test/image:pull"),
+				manifestHandler(t, http.MethodGet, manifestPath, tt.redirectStatus, digestHeader(testDigestHash)),
+			)...)
+
+			if tt.retried {
+				registry.AppendHandlers(manifestHandler(t, http.MethodGet, manifestPath, http.StatusOK, digestHeader(testDigestHash)))
+			}
+
+			c := newRegistryContainer(registry.Addr()+"/test/image:latest", testRepoDigest)
+
+			lookup, release, err := newDigestLookup(newTestLogger(t), t.Context(), c, "", auth.NewSession(registryConfig.Registry{}, ratelimit.New()), "", nil)
+			require.NoError(t, err)
+
+			defer release()
+
+			// The stub's client has the registry's test certificate in its
+			// root pool.
+			lookup.client = registry.Client()
+
+			got, err := lookup.fetch(t.Context(), http.MethodGet)
+			require.NoError(t, err)
+			assert.Equal(t, NormalizeDigest(newTestLogger(t), testDigestHash), got)
+		})
+	}
+}
+
+// TestCompareDigestWithRemote_redirectedChallenge verifies that when the
+// registry redirects the /v2/ challenge to another host, the comparison sends
+// its HEAD request to that host.
+func TestCompareDigestWithRemote_redirectedChallenge(t *testing.T) {
 	t.Parallel()
 
 	server := httpstub.New(t)
@@ -1294,10 +1420,76 @@ func TestCompareDigest_RedirectedChallenge(t *testing.T) {
 
 	c := newRegistryContainer(server.Addr()+"/test/image:latest", testRepoDigest)
 
-	got, err := CompareDigest(newTestLogger(t), context.Background(),
-		c, "token", registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+	got, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
+		c, "token", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
 	require.NoError(t, err)
 	assert.True(t, got)
+}
+
+// TestCompareDigestWithRemote_redirectedChallengeHeadRetry verifies that a
+// 401 or 404 from the host the challenge redirected to is retried with HEAD on
+// the registry's own host, whose response decides the check without a GET.
+func TestCompareDigestWithRemote_redirectedChallengeHeadRetry(t *testing.T) {
+	t.Parallel()
+
+	const manifestPath = "/v2/test/image/manifests/latest"
+
+	tests := []struct {
+		name string
+		// status is the redirect host's response to the HEAD request.
+		status int
+		// originalStatus is the registry's response to the HEAD retry.
+		originalStatus int
+		// wantErr is the error the check must return, nil for a match.
+		wantErr error
+	}{
+		{name: "401 from the redirect host", status: http.StatusUnauthorized, originalStatus: http.StatusOK},
+		{name: "404 from the redirect host", status: http.StatusNotFound, originalStatus: http.StatusOK},
+		{
+			name:           "404 from both hosts",
+			status:         http.StatusNotFound,
+			originalStatus: http.StatusNotFound,
+			wantErr:        errManifestNotFound,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httpstub.New(t)
+			redirectServer := httpstub.New(t)
+
+			server.AppendHandlers(
+				challengeRedirectHandler(t, redirectServer.Addr()),
+				manifestHandler(t, http.MethodHead, manifestPath, tt.originalStatus, digestHeader(testDigestHash)),
+			)
+			redirectServer.AppendHandlers(
+				append(bearerChallengeHandlers(t, redirectServer.Addr(), "repository:test/image:pull"),
+					manifestHandler(t, http.MethodHead, manifestPath, tt.status, nil),
+				)...,
+			)
+
+			c := newRegistryContainer(server.Addr()+"/test/image:latest", server.Addr()+"/test/image@"+testDigestHash)
+
+			match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), t.Context(),
+				c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
+			assert.Len(t, server.ReceivedRequests(), 2)
+			assert.Len(t, redirectServer.ReceivedRequests(), 3)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.False(t, match)
+				assert.Empty(t, remoteDigest)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.True(t, match)
+			assert.Equal(t, testDigestHash, remoteDigest)
+		})
+	}
 }
 
 // TestCompareDigestWithRemote verifies that a registry digest that differs from
@@ -1317,7 +1509,7 @@ func TestCompareDigestWithRemote(t *testing.T) {
 		"registry.example.com/myapp@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 	match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-		c, "", registryConfig.Registry{}, ratelimit.New(), server.URL())
+		c, "", auth.NewSession(registryConfig.Registry{}, ratelimit.New()), server.URL())
 	require.NoError(t, err)
 	assert.False(t, match)
 	assert.Equal(t, "sha256:"+remoteHash, remoteDigest)
@@ -1506,7 +1698,7 @@ func TestCompareDigestWithRemote_MirrorHeadFailure(t *testing.T) {
 			c := newRegistryContainer(registryAddr+"/test/image:latest", testRepoDigest)
 
 			match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-				c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New(), mirror.Addr(), "")
+				c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), mirror.Addr(), "")
 			require.NoError(t, err)
 			assert.True(t, match)
 			assert.Equal(t, testDigestHash, remoteDigest)
@@ -1588,7 +1780,7 @@ func TestCompareDigestWithRemote_tokenFailure(t *testing.T) {
 			c := newRegistryContainer(registry.Addr()+"/test/image:latest", testRepoDigest)
 
 			match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), t.Context(),
-				c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New(), mirror.Addr(), "")
+				c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), mirror.Addr(), "")
 			require.NoError(t, err)
 			assert.True(t, match)
 			assert.Equal(t, testDigestHash, remoteDigest)
@@ -1606,7 +1798,7 @@ func TestCompareDigestWithRemote_noRegistryHost(t *testing.T) {
 	c := newRegistryContainer("a_b.example.com/repo:tag", testRepoDigest)
 
 	_, _, err := CompareDigestWithRemote(newTestLogger(t), t.Context(),
-		c, "", registryConfig.Registry{}, ratelimit.New())
+		c, "", auth.NewSession(registryConfig.Registry{}, ratelimit.New()))
 	require.ErrorIs(t, err, auth.ErrMissingRegistryHost)
 }
 
@@ -1619,7 +1811,7 @@ func TestFetchDigestForTag_noRegistryHost(t *testing.T) {
 	c := newRegistryContainer("a_b.example.com/repo:tag", testRepoDigest)
 
 	_, err := FetchDigestForTag(newTestLogger(t), t.Context(),
-		c, "", "v1.0.0", registryConfig.Registry{}, ratelimit.New())
+		c, "", "v1.0.0", auth.NewSession(registryConfig.Registry{}, ratelimit.New()))
 	require.ErrorIs(t, err, auth.ErrMissingRegistryHost)
 }
 
@@ -1657,7 +1849,7 @@ func TestCompareDigestWithRemote_unreachableEndpoint(t *testing.T) {
 	c := newRegistryContainer(listener.Addr().String()+"/test/image:latest", testRepoDigest)
 
 	match, _, err := CompareDigestWithRemote(newTestLogger(t), t.Context(),
-		c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New(), mirror.Addr(), "")
+		c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), mirror.Addr(), "")
 	require.ErrorIs(t, err, auth.ErrRequestFailed, "the error is the registry's failed connection")
 	assert.False(t, match)
 	assert.Equal(t, int32(1), accepted.Load())
@@ -1709,7 +1901,7 @@ func TestCompareDigestWithRemote_mirrorNotFoundOrRefused(t *testing.T) {
 			c := newRegistryContainer(registry.Addr()+"/test/image:latest", testRepoDigest)
 
 			match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), t.Context(),
-				c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New(), mirror.Addr(), "")
+				c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), mirror.Addr(), "")
 			require.NoError(t, err)
 			assert.True(t, match)
 			assert.Equal(t, testDigestHash, remoteDigest)
@@ -1735,7 +1927,7 @@ func TestCompareDigestWithRemote_SkipsInvalidEndpoint(t *testing.T) {
 	c := newRegistryContainer(server.Addr()+"/myapp:latest", "registry.example.com/myapp@"+remoteHash)
 
 	match, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-		c, "", registryConfig.Registry{}, ratelimit.New(), "bad host", server.URL())
+		c, "", auth.NewSession(registryConfig.Registry{}, ratelimit.New()), "bad host", server.URL())
 	require.NoError(t, err)
 	assert.True(t, match)
 	assert.Len(t, server.ReceivedRequests(), 2)
@@ -1762,7 +1954,7 @@ func TestCompareDigestWithRemote_Head429DoesNotFallBackToGET(t *testing.T) {
 		"lscr.io/linuxserver/radarr@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 	match, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-		c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New(), server.URL())
+		c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), server.URL())
 	require.ErrorIs(t, err, ratelimit.ErrRateLimited)
 	assert.False(t, match)
 }
@@ -1794,7 +1986,7 @@ func TestCompareDigestWithRemote_429DoesNotContinueToNextEndpoint(t *testing.T) 
 		"lscr.io/linuxserver/radarr@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 	match, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-		c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New(), primary.URL(), mirror.URL())
+		c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), primary.URL(), mirror.URL())
 	require.ErrorIs(t, err, ratelimit.ErrRateLimited)
 	assert.False(t, match)
 	assert.Len(t, primary.ReceivedRequests(), 3)
@@ -1829,8 +2021,8 @@ func TestTokenService_SeparatesTestsSharingATokenURL(t *testing.T) {
 
 			c := newRegistryContainer(registry.Addr()+"/test/image:latest", testRepoDigest)
 
-			match, err := CompareDigest(newTestLogger(t), context.Background(),
-				c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+			match, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
+				c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
 			require.NoError(t, err)
 			assert.True(t, match)
 		})
@@ -1878,7 +2070,7 @@ func TestCompareDigestWithRemote_UnauthorizedIsError(t *testing.T) {
 		registry.Addr()+"/linuxserver/radarr@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 	match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-		c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+		c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
 	require.ErrorIs(t, err, errInvalidRegistryResponse)
 	assert.False(t, match)
 	assert.Empty(t, remoteDigest)
@@ -1915,7 +2107,7 @@ func TestCompareDigestWithRemote_HeadRejectedFallsBackToGet(t *testing.T) {
 		registry.Addr()+"/linuxserver/radarr@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 	match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-		c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+		c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
 	require.NoError(t, err)
 	assert.False(t, match)
 	assert.Equal(t, remote, remoteDigest)
@@ -1977,7 +2169,7 @@ func TestFetchDigestForTag(t *testing.T) {
 			c := newRegistryContainer(registry.Addr()+"/test/image:latest", testRepoDigest)
 
 			got, err := FetchDigestForTag(newTestLogger(t), t.Context(),
-				c, "", "v1.2.3", registryConfig.Registry{TLSSkip: true}, ratelimit.New())
+				c, "", "v1.2.3", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()))
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.Empty(t, got)
@@ -2017,7 +2209,7 @@ func TestFetchDigestForTag_MirrorHeadFailure(t *testing.T) {
 	c := newRegistryContainer(registry.Addr()+"/test/image:latest", testRepoDigest)
 
 	got, err := FetchDigestForTag(newTestLogger(t), t.Context(),
-		c, "", "v1.2.3", registryConfig.Registry{TLSSkip: true}, ratelimit.New(), mirror.Addr(), "")
+		c, "", "v1.2.3", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), mirror.Addr(), "")
 	require.NoError(t, err)
 	assert.Empty(t, got)
 }
@@ -2047,7 +2239,7 @@ func TestCompareDigestWithRemote_MirrorRefusalIsNotLocalOnly(t *testing.T) {
 
 	for range 2 {
 		match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-			newLocalOnlyContainer(""), "", registryConfig.Registry{TLSSkip: true}, ratelimit.New(),
+			newLocalOnlyContainer(""), "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()),
 			mirror.Addr(), registry.Addr())
 		require.NoError(t, err)
 		assert.True(t, match)
@@ -2073,11 +2265,118 @@ func TestCompareDigestWithRemote_LocalOnlyRefused(t *testing.T) {
 	server.AppendHandlers(refusedProbeHandlers(t, "/v2/library/atlas-badgerdb/manifests/latest")...)
 
 	match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-		newLocalOnlyContainer(""), "", registryConfig.Registry{TLSSkip: true}, ratelimit.New(), server.Addr())
-	require.NoError(t, err)
-	assert.True(t, match)
+		newLocalOnlyContainer(""), "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), server.Addr())
+	require.ErrorIs(t, err, ErrLocalOnlyImage)
+	assert.False(t, match)
 	assert.Empty(t, remoteDigest)
 	assert.Len(t, server.ReceivedRequests(), 2)
+}
+
+// TestCompareDigestWithRemote_unservedImage verifies that an image the
+// registry never served under its name is a local build when the registry
+// responds with a 404 or refuses its repository, also to the GET fallback.
+// The verdict is not cached, even for a refused single-component name.
+func TestCompareDigestWithRemote_unservedImage(t *testing.T) {
+	const manifestPath = "/v2/local/app/manifests/latest"
+
+	tests := []struct {
+		name string
+		// probe returns the registry's handlers for one check.
+		probe func(t *testing.T) []http.HandlerFunc
+		// imageName is the container's image name.
+		imageName string
+		// repoDigests holds none for the image's repository.
+		repoDigests []string
+		// wantRequests is the number of requests two checks send.
+		wantRequests int
+	}{
+		{
+			name: "missing manifest",
+			probe: func(t *testing.T) []http.HandlerFunc {
+				t.Helper()
+
+				return []http.HandlerFunc{
+					anonymousRegistryHandler(t),
+					manifestHandler(t, http.MethodHead, manifestPath, http.StatusNotFound, nil),
+				}
+			},
+			imageName:    "local/app:latest",
+			wantRequests: 4,
+		},
+		{
+			name: "missing manifest after the GET fallback",
+			probe: func(t *testing.T) []http.HandlerFunc {
+				t.Helper()
+
+				return []http.HandlerFunc{
+					anonymousRegistryHandler(t),
+					manifestHandler(t, http.MethodHead, manifestPath, http.StatusInternalServerError, nil),
+					anonymousRegistryHandler(t),
+					manifestHandler(t, http.MethodGet, manifestPath, http.StatusNotFound, nil),
+				}
+			},
+			imageName:    "local/app:latest",
+			wantRequests: 8,
+		},
+		{
+			name: "refused repository",
+			probe: func(t *testing.T) []http.HandlerFunc {
+				t.Helper()
+
+				return refusedProbeHandlers(t, manifestPath)
+			},
+			imageName:    "local/app:latest",
+			wantRequests: 4,
+		},
+		{
+			name: "refused repository of a single-component name",
+			probe: func(t *testing.T) []http.HandlerFunc {
+				t.Helper()
+
+				return refusedProbeHandlers(t, "/v2/library/app/manifests/latest")
+			},
+			imageName:    "app:latest",
+			wantRequests: 4,
+		},
+		{
+			name: "missing manifest for a retagged image",
+			probe: func(t *testing.T) []http.HandlerFunc {
+				t.Helper()
+
+				return []http.HandlerFunc{
+					anonymousRegistryHandler(t),
+					manifestHandler(t, http.MethodHead, manifestPath, http.StatusNotFound, nil),
+				}
+			},
+			imageName:    "local/app:latest",
+			repoDigests:  []string{"busybox@" + testLocalDigest},
+			wantRequests: 4,
+		},
+	}
+
+	// The subtests share the local-only cache, so they run one at a time.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearLocalOnlyImageCache()
+			t.Cleanup(clearLocalOnlyImageCache)
+
+			server := httpstub.New(t)
+			server.AppendHandlers(tt.probe(t)...)
+			server.AppendHandlers(tt.probe(t)...)
+
+			c := newRegistryContainer(tt.imageName, tt.repoDigests...)
+
+			for range 2 {
+				match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
+					c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), server.Addr())
+				require.ErrorIs(t, err, ErrLocalOnlyImage)
+				assert.False(t, match)
+				assert.Empty(t, remoteDigest)
+			}
+
+			assert.Len(t, server.ReceivedRequests(), tt.wantRequests, "the verdict was cached instead of probed again")
+		})
+	}
 }
 
 // TestCompareDigestWithRemote_FailedProbeIsNotLocalOnly verifies that a probe
@@ -2086,7 +2385,9 @@ func TestCompareDigestWithRemote_LocalOnlyRefused(t *testing.T) {
 //
 // The next check probes the image again. A 404 means the repository exists
 // without the tag. A 401 for a token the registry does not accept, such as an
-// expired one, says nothing about the repository.
+// expired one, says nothing about the repository. The check reports it as a
+// denial of access, since the image's repo digest shows that repository served
+// it.
 func TestCompareDigestWithRemote_FailedProbeIsNotLocalOnly(t *testing.T) {
 	const manifestPath = "/v2/library/nginx/manifests/latest"
 
@@ -2095,8 +2396,9 @@ func TestCompareDigestWithRemote_FailedProbeIsNotLocalOnly(t *testing.T) {
 	tests := []struct {
 		name string
 		// probe returns the registry's handlers for one check.
-		probe   func(t *testing.T) []http.HandlerFunc
-		wantErr error
+		probe      func(t *testing.T) []http.HandlerFunc
+		wantErr    error
+		wantDenied bool
 		// wantRequests is the number of requests two checks send.
 		wantRequests int
 	}{
@@ -2118,14 +2420,10 @@ func TestCompareDigestWithRemote_FailedProbeIsNotLocalOnly(t *testing.T) {
 			probe: func(t *testing.T) []http.HandlerFunc {
 				t.Helper()
 
-				return []http.HandlerFunc{
-					anonymousRegistryHandler(t),
-					manifestHandler(t, http.MethodHead, manifestPath, http.StatusUnauthorized, rejected),
-					anonymousRegistryHandler(t),
-					manifestHandler(t, http.MethodGet, manifestPath, http.StatusUnauthorized, rejected),
-				}
+				return deniedProbeHandlers(t, manifestPath, rejected)
 			},
 			wantErr:      errInvalidRegistryResponse,
+			wantDenied:   true,
 			wantRequests: 8,
 		},
 	}
@@ -2144,12 +2442,261 @@ func TestCompareDigestWithRemote_FailedProbeIsNotLocalOnly(t *testing.T) {
 
 			for range 2 {
 				match, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-					c, "", registryConfig.Registry{TLSSkip: true}, ratelimit.New(), server.Addr())
+					c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), server.Addr())
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.False(t, match)
+
+				if tt.wantDenied {
+					require.ErrorIs(t, err, ErrAccessDenied)
+				} else {
+					require.NotErrorIs(t, err, ErrAccessDenied)
+				}
 			}
 
 			assert.Len(t, server.ReceivedRequests(), tt.wantRequests, "a failed probe was cached instead of repeated")
+		})
+	}
+}
+
+// TestCompareDigestWithRemote_accessDenied verifies that a registry that
+// denies access to an image it served before reports the denial.
+//
+// The registry denies access when it refuses the repository or denies the
+// token request. Without credentials, a denial of an image the registry never
+// served is a local build. With credentials, it is an ordinary failed check.
+// TestCompareDigestWithRemote_FailedProbeIsNotLocalOnly covers a rejected
+// manifest request and a missing tag.
+func TestCompareDigestWithRemote_accessDenied(t *testing.T) {
+	t.Parallel()
+
+	const manifestPath = "/v2/owner/app/manifests/latest"
+
+	served := []string{"owner/app@" + testLocalDigest}
+
+	// refused returns the handlers of a registry that refuses the repository,
+	// as Docker Hub does for a repository the request cannot read.
+	refused := func(t *testing.T, _ string) []http.HandlerFunc {
+		t.Helper()
+
+		return refusedProbeHandlers(t, manifestPath)
+	}
+
+	// deniedToken returns the handlers of a registry whose token service
+	// denies the token request, as GHCR does for a repository the request
+	// cannot read.
+	deniedToken := func(t *testing.T, addr string) []http.HandlerFunc {
+		t.Helper()
+
+		return []http.HandlerFunc{
+			bearerChallengeHandler(t, addr, "repository:owner/app:pull"),
+			httpstub.CombineHandlers(
+				httpstub.VerifyRequest(t, http.MethodGet, httpstub.Path("/token")),
+				httpstub.RespondWith(http.StatusForbidden, `{"errors":[{"code":"DENIED"}]}`, nil),
+			),
+		}
+	}
+
+	// deniedManifest returns the handlers of a registry that answers a
+	// missing repository with a 401 and no error code, as Quay does.
+	deniedManifest := func(t *testing.T, _ string) []http.HandlerFunc {
+		t.Helper()
+
+		challenge := http.Header{"Www-Authenticate": {`Bearer realm="https://quay.io/v2/auth",service="quay.io"`}}
+
+		return deniedProbeHandlers(t, manifestPath, challenge)
+	}
+
+	// basicAuth returns the handler of a registry that requires Basic auth.
+	basicAuth := func(t *testing.T, _ string) []http.HandlerFunc {
+		t.Helper()
+
+		return []http.HandlerFunc{
+			httpstub.CombineHandlers(
+				httpstub.VerifyRequest(t, http.MethodGet, httpstub.Path("/v2/")),
+				httpstub.RespondWith(http.StatusUnauthorized, "", http.Header{"Www-Authenticate": {`Basic realm="registry"`}}),
+			),
+		}
+	}
+
+	tests := []struct {
+		name string
+		// probe returns the registry's handlers for the check.
+		probe       func(t *testing.T, addr string) []http.HandlerFunc
+		repoDigests []string
+		// registryAuth is the encoded credentials, empty for none.
+		registryAuth string
+		// wantErr is the expected sentinel, nil for an ordinary failed check.
+		wantErr error
+	}{
+		{name: "refused repository", probe: refused, repoDigests: served, wantErr: ErrAccessDenied},
+		{name: "denied token request", probe: deniedToken, repoDigests: served, wantErr: ErrAccessDenied},
+		{name: "denied token request for an image without repo digests", probe: deniedToken, wantErr: ErrLocalOnlyImage},
+		{
+			name:        "refused repository for a retagged image",
+			probe:       refused,
+			repoDigests: []string{"busybox@" + testLocalDigest},
+			wantErr:     ErrLocalOnlyImage,
+		},
+		{
+			name:         "denied token request with credentials for an image without repo digests",
+			probe:        deniedToken,
+			registryAuth: testRegistryAuth,
+		},
+		{name: "denied manifest request for an image without repo digests", probe: deniedManifest, wantErr: ErrLocalOnlyImage},
+		{name: "Basic auth without credentials for an image without repo digests", probe: basicAuth, wantErr: ErrLocalOnlyImage},
+		{
+			name:         "denied manifest request with credentials for an image without repo digests",
+			probe:        deniedManifest,
+			registryAuth: testRegistryAuth,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httpstub.New(t)
+			handlers := tt.probe(t, server.Addr())
+			server.AppendHandlers(handlers...)
+
+			c := newRegistryContainer("owner/app:latest", tt.repoDigests...)
+
+			match, remoteDigest, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
+				c, tt.registryAuth, auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), server.Addr())
+			require.Error(t, err)
+			assert.False(t, match)
+			assert.Empty(t, remoteDigest)
+
+			for _, sentinel := range []error{ErrAccessDenied, ErrLocalOnlyImage} {
+				if errors.Is(tt.wantErr, sentinel) {
+					require.ErrorIs(t, err, sentinel)
+				} else {
+					require.NotErrorIs(t, err, sentinel)
+				}
+			}
+
+			assert.Len(t, server.ReceivedRequests(), len(handlers))
+		})
+	}
+}
+
+// TestCompareDigestWithRemote_accessDeniedWithMirror verifies that only the
+// canonical registry's denial reports access as denied when a Docker Hub
+// mirror comes first.
+//
+// The registry's denied token request decides the result even after a mirror
+// whose HEAD request fails. A mirror's refusal does not count when the
+// registry has no such tag.
+func TestCompareDigestWithRemote_accessDeniedWithMirror(t *testing.T) {
+	t.Parallel()
+
+	const manifestPath = "/v2/owner/app/manifests/latest"
+
+	t.Run("the registry denies the token after a failed mirror", func(t *testing.T) {
+		t.Parallel()
+
+		mirror := httpstub.New(t)
+		registry := httpstub.New(t)
+
+		// The mirror's HEAD failure asks for the GET fallback, and the
+		// registry denies its token in the HEAD and the GET round.
+		mirror.AppendHandlers(
+			anonymousRegistryHandler(t),
+			manifestHandler(t, http.MethodHead, manifestPath, http.StatusServiceUnavailable, nil),
+			anonymousRegistryHandler(t),
+			manifestHandler(t, http.MethodGet, manifestPath, http.StatusServiceUnavailable, nil),
+		)
+
+		for range 2 {
+			registry.AppendHandlers(
+				bearerChallengeHandler(t, registry.Addr(), "repository:owner/app:pull"),
+				httpstub.CombineHandlers(
+					httpstub.VerifyRequest(t, http.MethodGet, httpstub.Path("/token")),
+					httpstub.RespondWith(http.StatusForbidden, `{"errors":[{"code":"DENIED"}]}`, nil),
+				),
+			)
+		}
+
+		c := newRegistryContainer("owner/app:latest", "owner/app@"+testLocalDigest)
+
+		match, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
+			c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), mirror.Addr(), registry.Addr())
+		require.ErrorIs(t, err, ErrAccessDenied)
+		assert.False(t, match)
+		assert.Len(t, mirror.ReceivedRequests(), 4)
+		assert.Len(t, registry.ReceivedRequests(), 4)
+	})
+
+	t.Run("the mirror refuses and the registry has no such tag", func(t *testing.T) {
+		t.Parallel()
+
+		mirror := httpstub.New(t)
+		registry := httpstub.New(t)
+
+		mirror.AppendHandlers(refusedProbeHandlers(t, manifestPath)...)
+		registry.AppendHandlers(
+			anonymousRegistryHandler(t),
+			manifestHandler(t, http.MethodHead, manifestPath, http.StatusNotFound, nil),
+		)
+
+		c := newRegistryContainer("owner/app:latest", "owner/app@"+testLocalDigest)
+
+		match, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
+			c, "", auth.NewSession(registryConfig.Registry{TLSSkip: true}, ratelimit.New()), mirror.Addr(), registry.Addr())
+		require.ErrorIs(t, err, errManifestNotFound)
+		require.NotErrorIs(t, err, ErrAccessDenied)
+		assert.False(t, match)
+	})
+}
+
+// TestDigestForRepository verifies that a repo digest matches an image's repository
+// in canonical form, whatever tag or digest follows the image name, and that
+// no other repository and no malformed entry matches.
+func TestDigestForRepository(t *testing.T) {
+	t.Parallel()
+
+	const digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+	tests := []struct {
+		name        string
+		repoDigests []string
+		imageName   string
+		want        string
+	}{
+		{
+			name:        "short Docker Hub name",
+			repoDigests: []string{"docker.io/library/nginx@" + digest},
+			imageName:   "nginx:latest",
+			want:        digest,
+		},
+		{
+			name:        "registry host and digest suffix",
+			repoDigests: []string{"other/app@sha256:22", "ghcr.io/owner/app@" + digest},
+			imageName:   "ghcr.io/owner/app:1.0@sha256:33",
+			want:        digest,
+		},
+		{
+			name:        "another repository",
+			repoDigests: []string{"busybox@" + digest},
+			imageName:   "owner/app:latest",
+		},
+		{
+			name:        "entries without a digest",
+			repoDigests: []string{"owner/app", "owner/app@"},
+			imageName:   "owner/app:latest",
+		},
+		{
+			name:        "unparseable image name",
+			repoDigests: []string{"owner/app@" + digest},
+			imageName:   "Owner/App:latest",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, DigestForRepository(tt.repoDigests, tt.imageName))
 		})
 	}
 }
@@ -2241,8 +2788,13 @@ func TestIsRefusedLocalImage(t *testing.T) {
 			err: denied,
 		},
 		{
-			name:      "false for non-manifest errors",
+			name:      "false for a single-component name without repo digests",
 			container: newRegistryContainer("atlas-badgerdb"),
+			err:       denied,
+		},
+		{
+			name:      "false for non-manifest errors",
+			container: newRegistryContainer("atlas-badgerdb", "atlas-badgerdb"+digestSuffix),
 			err:       fmt.Errorf("%w: status 500", errInvalidRegistryResponse),
 		},
 	}
@@ -2283,14 +2835,15 @@ func TestLocalOnlyImageCache(t *testing.T) {
 	server.AppendHandlers(refusedProbeHandlers(t, retaggedPath)...)
 	server.AppendHandlers(refusedProbeHandlers(t, manifestPath)...)
 
-	// compare compares the container with the registry and expects a match.
+	// compare compares the container with the registry and expects a
+	// local-only image.
 	compare := func(c *container.Container) {
 		t.Helper()
 
 		match, _, err := CompareDigestWithRemote(newTestLogger(t), context.Background(),
-			c, "", settings, ratelimit.New(), server.Addr())
-		require.NoError(t, err)
-		assert.True(t, match)
+			c, "", auth.NewSession(settings, ratelimit.New()), server.Addr())
+		require.ErrorIs(t, err, ErrLocalOnlyImage)
+		assert.False(t, match)
 	}
 
 	// The image is tagged under both names, so every container of it lists
@@ -2524,9 +3077,9 @@ func TestDigestLookup_fetch_stubRegistry(t *testing.T) {
 	}
 }
 
-// TestFetchDigestForTag_localImages verifies that a release tag lookup for a
-// locally built image, which has no repo digests, fails without a request for
-// any registry host.
+// TestFetchDigestForTag_localImages verifies that a release tag lookup for an
+// image the daemon built and never pushed fails without a request for any
+// registry host.
 func TestFetchDigestForTag_localImages(t *testing.T) {
 	t.Parallel()
 
@@ -2538,8 +3091,13 @@ func TestFetchDigestForTag_localImages(t *testing.T) {
 		t.Run(image, func(t *testing.T) {
 			t.Parallel()
 
+			c := modelfixture.Container(
+				containerfixture.WithImageName(image),
+				containerfixture.WithImageIdentity(&dockerImage.Identity{Build: []dockerImage.BuildIdentity{{Ref: "build-ref"}}}),
+			)
+
 			got, err := FetchDigestForTag(newTestLogger(t), t.Context(),
-				newRegistryContainer(image), "", "v1.0.0", registryConfig.Registry{}, ratelimit.New())
+				c, "", "v1.0.0", auth.NewSession(registryConfig.Registry{}, ratelimit.New()))
 			require.ErrorIs(t, err, errInvalidRegistryResponse)
 			assert.Empty(t, got)
 		})
@@ -2605,10 +3163,10 @@ func TestDigestLookup_fetch_slowResponse(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
-// TestBuildManifestURL verifies the manifest URL and registry host built for an
-// image, with the TLS setting and host overrides. An lscr.io image is built on
+// TestBuildManifestURLForImage verifies the manifest URL built for an image
+// with the TLS setting and host overrides. The URL for an lscr.io image uses
 // ghcr.io, which hosts it.
-func TestBuildManifestURL(t *testing.T) {
+func TestBuildManifestURLForImage(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -2617,50 +3175,43 @@ func TestBuildManifestURL(t *testing.T) {
 		image        string
 		hostOverride string
 		expectedURL  string
-		expectedHost string
 		wantErr      bool
 		// errIs is the cause the build error must also wrap, nil to skip the check.
 		errIs error
 	}{
 		{
-			name:         "builds HTTPS manifest URL with empty override",
-			image:        "nginx:latest",
-			expectedURL:  "https://index.docker.io/v2/library/nginx/manifests/latest",
-			expectedHost: "index.docker.io",
+			name:        "builds HTTPS manifest URL with empty override",
+			image:       "nginx:latest",
+			expectedURL: "https://index.docker.io/v2/library/nginx/manifests/latest",
 		},
 		{
-			name:         "builds HTTP manifest URL when TLS is skipped",
-			tlsSkip:      true,
-			image:        "nginx:latest",
-			expectedURL:  "http://index.docker.io/v2/library/nginx/manifests/latest",
-			expectedHost: "index.docker.io",
+			name:        "builds HTTP manifest URL when TLS is skipped",
+			tlsSkip:     true,
+			image:       "nginx:latest",
+			expectedURL: "http://index.docker.io/v2/library/nginx/manifests/latest",
 		},
 		{
 			name:         "overrides host with bare host string",
 			image:        "nginx:latest",
 			hostOverride: "mirror.example.com",
 			expectedURL:  "https://mirror.example.com/v2/library/nginx/manifests/latest",
-			expectedHost: "index.docker.io",
 		},
 		{
 			name:         "overrides host and scheme from full URL",
 			image:        "nginx:latest",
 			hostOverride: "http://mirror.example.com:5000",
 			expectedURL:  "http://mirror.example.com:5000/v2/library/nginx/manifests/latest",
-			expectedHost: "index.docker.io",
 		},
 		{
-			name:         "builds lscr.io images on ghcr.io, which hosts them",
-			image:        "lscr.io/linuxserver/radarr:latest",
-			expectedURL:  "https://ghcr.io/v2/linuxserver/radarr/manifests/latest",
-			expectedHost: "ghcr.io",
+			name:        "builds lscr.io images on ghcr.io, which hosts them",
+			image:       "lscr.io/linuxserver/radarr:latest",
+			expectedURL: "https://ghcr.io/v2/linuxserver/radarr/manifests/latest",
 		},
 		{
 			name:         "overrides host with a bare host and port",
 			image:        "nginx:latest",
 			hostOverride: "127.0.0.1:5000",
 			expectedURL:  "https://127.0.0.1:5000/v2/library/nginx/manifests/latest",
-			expectedHost: "index.docker.io",
 		},
 		{
 			name:    "rejects an image reference without a registry host",
@@ -2682,7 +3233,7 @@ func TestBuildManifestURL(t *testing.T) {
 
 			settings := registryConfig.Registry{TLSSkip: tt.tlsSkip}
 
-			gotURL, gotHost, _, err := buildManifestURL(newTestLogger(t), newRegistryContainer(tt.image), settings, tt.hostOverride)
+			gotURL, _, err := buildManifestURLForImage(newTestLogger(t), tt.image, "", settings, tt.hostOverride)
 			if tt.wantErr {
 				require.ErrorIs(t, err, errFailedBuildManifestURL)
 
@@ -2697,9 +3248,38 @@ func TestBuildManifestURL(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedURL, gotURL)
-			assert.Equal(t, tt.expectedHost, gotHost)
 		})
 	}
+}
+
+// TestNewDigestLookup_errors covers two errors of a lookup that cannot start:
+// a manifest URL failure that names itself once and a canceled wait for the
+// anonymous GHCR serial slot that does not read as a token failure.
+func TestNewDigestLookup_errors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("manifest URL failure", func(t *testing.T) {
+		t.Parallel()
+
+		c := newRegistryContainer("http://invalid url with spaces/test/image:latest", testRepoDigest)
+
+		_, _, err := newDigestLookup(newTestLogger(t), t.Context(), c, "", auth.NewSession(registryConfig.Registry{}, ratelimit.New()), "", nil)
+		require.ErrorIs(t, err, errFailedBuildManifestURL)
+		assert.Equal(t, 1, strings.Count(err.Error(), errFailedBuildManifestURL.Error()))
+	})
+
+	t.Run("canceled serial slot wait", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		c := newRegistryContainer("ghcr.io/test/image:latest", testRepoDigest)
+
+		_, _, err := newDigestLookup(newTestLogger(t), ctx, c, "", auth.NewSession(registryConfig.Registry{}, ratelimit.New()), "", nil)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.NotErrorIs(t, err, errFailedGetToken)
+	})
 }
 
 // TestHandleManifestResponse verifies how manifest responses are turned into a
@@ -2792,6 +3372,25 @@ func TestHandleManifestResponse(t *testing.T) {
 			redirected:   false,
 			parsedURL:    mustParseURL("https://registry.example.com/v2/manifests/latest"),
 			wantErr:      true,
+			wantErrIs:    errManifestNotFound,
+		},
+		{
+			name:   "GET 404 on redirected host retries on original host",
+			method: http.MethodGet,
+			setupResponse: func() *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Status:     "404 Not Found",
+					Header:     http.Header{},
+					Body:       http.NoBody,
+					Request:    &http.Request{URL: mustParseURL("https://redirect.example.com/v2/manifests/latest")},
+				}
+			},
+			originalHost:     "registry.example.com",
+			redirected:       true,
+			parsedURL:        mustParseURL("https://redirect.example.com/v2/manifests/latest"),
+			expectedURL:      "https://registry.example.com/v2/manifests/latest",
+			expectedRedirect: false,
 		},
 		{
 			name:   "HEAD 401 asks for the GET fallback",
@@ -2810,6 +3409,42 @@ func TestHandleManifestResponse(t *testing.T) {
 			parsedURL:    mustParseURL("https://registry.example.com/v2/manifests/latest"),
 			wantErr:      true,
 			wantErrIs:    errHeadFallback,
+		},
+		{
+			name:   "HEAD 401 on redirected host retries on original host",
+			method: http.MethodHead,
+			setupResponse: func() *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Status:     "401 Unauthorized",
+					Header:     http.Header{"Www-Authenticate": []string{"Bearer"}},
+					Body:       http.NoBody,
+					Request:    &http.Request{URL: mustParseURL("https://redirect.example.com/v2/manifests/latest")},
+				}
+			},
+			originalHost:     "registry.example.com",
+			redirected:       true,
+			parsedURL:        mustParseURL("https://redirect.example.com/v2/manifests/latest"),
+			expectedURL:      "https://registry.example.com/v2/manifests/latest",
+			expectedRedirect: false,
+		},
+		{
+			name:   "HEAD 404 on redirected host retries on original host",
+			method: http.MethodHead,
+			setupResponse: func() *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Status:     "404 Not Found",
+					Header:     http.Header{},
+					Body:       http.NoBody,
+					Request:    &http.Request{URL: mustParseURL("https://redirect.example.com/v2/manifests/latest")},
+				}
+			},
+			originalHost:     "registry.example.com",
+			redirected:       true,
+			parsedURL:        mustParseURL("https://redirect.example.com/v2/manifests/latest"),
+			expectedURL:      "https://registry.example.com/v2/manifests/latest",
+			expectedRedirect: false,
 		},
 		{
 			name:   "3xx redirect updates URL host",
@@ -2917,6 +3552,39 @@ func TestHandleManifestResponse(t *testing.T) {
 			wantErrIs:    errRepositoryDenied,
 		},
 		{
+			name:   "rejected GET returns a denied manifest request",
+			method: http.MethodGet,
+			setupResponse: func() *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Status:     "401 Unauthorized",
+					Header:     http.Header{"Www-Authenticate": []string{`Basic realm="Registry Realm"`}},
+					Body:       http.NoBody,
+					Request:    &http.Request{URL: mustParseURL("https://registry.example.com/v2/manifests/latest")},
+				}
+			},
+			originalHost: "registry.example.com",
+			parsedURL:    mustParseURL("https://registry.example.com/v2/manifests/latest"),
+			wantErr:      true,
+			wantErrIs:    errManifestDenied,
+		},
+		{
+			name:   "forbidden GET returns a denied manifest request",
+			method: http.MethodGet,
+			setupResponse: func() *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Status:     "403 Forbidden",
+					Body:       http.NoBody,
+					Request:    &http.Request{URL: mustParseURL("https://registry.example.com/v2/manifests/latest")},
+				}
+			},
+			originalHost: "registry.example.com",
+			parsedURL:    mustParseURL("https://registry.example.com/v2/manifests/latest"),
+			wantErr:      true,
+			wantErrIs:    errManifestDenied,
+		},
+		{
 			name:   "refused HEAD on redirected host retries on original host",
 			method: http.MethodHead,
 			setupResponse: func() *http.Response {
@@ -3004,7 +3672,7 @@ func TestHandleManifestResponse(t *testing.T) {
 
 			got, err := handleManifestResponse(newTestLogger(t), resp,
 				tt.method,
-				tt.originalHost,
+				url.URL{Scheme: "https", Host: tt.originalHost},
 				tt.redirected,
 				tt.parsedURL,
 			)
@@ -3082,34 +3750,6 @@ func TestRetriesOnOriginalHost(t *testing.T) {
 			t.Parallel()
 
 			got := retriesOnOriginalHost(tt.status, tt.requestHost, "registry.example.com")
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
-// TestChallengeRedirectHost verifies that only a challenge redirected to a
-// host other than the image registry's sends the manifest request elsewhere.
-func TestChallengeRedirectHost(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name         string
-		redirectHost string
-		want         string
-	}{
-		{name: "challenge not redirected", redirectHost: "", want: ""},
-		{name: "challenge redirected to another host", redirectHost: "auth.example.com", want: "auth.example.com"},
-		{name: "challenge redirected on the registry's host", redirectHost: "registry.example.com", want: ""},
-		{name: "registry's host spelled in another case", redirectHost: "Registry.Example.com", want: ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			result := auth.TokenResult{Token: "", Redirected: tt.redirectHost != "", RedirectHost: tt.redirectHost}
-
-			got := challengeRedirectHost(result, "registry.example.com")
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -3912,14 +4552,13 @@ func TestDigestLookup_retryManifest(t *testing.T) {
 				log:          newTestLogger(t),
 				c:            nil,
 				client:       client,
-				limiter:      ratelimit.New(),
+				session:      auth.NewSession(registryConfig.Registry{}, ratelimit.New()),
 				fields:       nil,
 				registryAuth: "",
 				endpoints:    nil,
 				tag:          "",
-				originalHost: "registry.example.com",
+				original:     url.URL{Scheme: "https", Host: "registry.example.com"},
 				limitKey:     "registry.example.com",
-				settings:     registryConfig.Registry{},
 			}
 
 			retry := &manifestTarget{

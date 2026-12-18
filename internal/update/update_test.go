@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -12,15 +13,19 @@ import (
 	"github.com/stretchr/testify/require"
 
 	cerrdefs "github.com/containerd/errdefs"
+	dockerContainer "github.com/moby/moby/api/types/container"
 
 	composeApply "github.com/nicholas-fedor/watchtower/internal/compose/apply"
 	"github.com/nicholas-fedor/watchtower/internal/container"
+	"github.com/nicholas-fedor/watchtower/internal/container/filters"
 	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	"github.com/nicholas-fedor/watchtower/internal/git"
 	"github.com/nicholas-fedor/watchtower/internal/observability/logging"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	dockerConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/docker"
 	gitConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/git"
+	registryConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/registry"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/containerfixture"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/logcapture"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/modelfixture"
@@ -91,12 +96,31 @@ func staleGitTestContainer(
 	app, gitClient, commit := gitWatchedTestContainer(t, nil)
 	session := rebuild.NewSession(gitClient, composeApply.NewClient(dockerConfig.Docker{}))
 
-	_, err := checkStaleness(newTestLogger(t), t.Context(), newMockClient(t), config, ratelimit.New(),
+	_, err := checkStaleness(newTestLogger(t), t.Context(), newMockClient(t), config, auth.NewSession(registryConfig.Registry{}, ratelimit.New()),
 		session, progress, []*container.Container{app})
 	require.NoError(t, err)
 	require.True(t, app.IsStale())
 
 	return app, session, gitClient, commit
+}
+
+// vpnNetworkTestContainer returns a running container that joins the network
+// namespace of `vpn`.
+//
+// Parameters:
+//   - name: Container name, without the leading slash.
+//   - id: Container ID.
+//   - containerLabels: The container's labels.
+//
+// Returns:
+//   - *container.Container: The container.
+func vpnNetworkTestContainer(name, id string, containerLabels map[string]string) *container.Container {
+	return modelfixture.Container(
+		containerfixture.WithName("/"+name),
+		containerfixture.WithID(id),
+		containerfixture.WithNetworkMode("container:vpn"),
+		containerfixture.WithLabels(containerLabels),
+	)
 }
 
 // TestUpdate_ListingFailure checks that a session ends with the client's own
@@ -116,6 +140,119 @@ func TestUpdate_ListingFailure(t *testing.T) {
 	require.EqualError(t, err, listErr.Error())
 	assert.Nil(t, report)
 	assert.Nil(t, cleanupImages)
+}
+
+// TestUpdate_RecoversContainersLeftRenamed verifies that a session lists the
+// containers again after a container left under its temporary name takes its
+// own name back, since the first listing names it and its dependents by the
+// temporary name. A name filter for the container's own name then selects it,
+// and the session checks it for an update. The test builds its client mock
+// without the shared helper, whose recovery listing finds nothing.
+func TestUpdate_RecoversContainersLeftRenamed(t *testing.T) {
+	t.Parallel()
+
+	running := containerfixture.WithContainerState(dockerContainer.State{Running: true})
+	renamed := modelfixture.Container(
+		containerfixture.WithName("/vpn-replaced-vpn-id"),
+		containerfixture.WithID("vpn-id"),
+		running,
+	)
+	restored := modelfixture.Container(containerfixture.WithName("/vpn"), containerfixture.WithID("vpn-id"), running)
+
+	client := mockUpdate.NewMockClient(t)
+	client.EXPECT().ListDependents(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	mock.InOrder(
+		client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{renamed}, nil).Once(),
+		client.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).
+			Return([]*container.Container{renamed}, nil).Once(),
+		client.EXPECT().ListContainersNamed(mock.Anything, container.NamePattern("vpn")).Return(nil, nil).Once(),
+		client.EXPECT().RenameContainer(mock.Anything, renamed.ID(), "vpn").Return(nil).Once(),
+		client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{restored}, nil).Once(),
+		client.EXPECT().IsContainerStale(mock.Anything, restored, mock.Anything, mock.Anything).
+			Return(false, container.ImageID(""), "", nil).Once(),
+	)
+
+	log := newTestLogger(t)
+	filter, _, err := filters.BuildFilter(log, []string{"vpn"}, nil, nil, nil, nil, nil, false, "")
+	require.NoError(t, err)
+
+	report, _, err := update(log, t.Context(), client, updateParams.Params{Filter: filter}, ratelimit.New())
+	require.NoError(t, err)
+
+	scanned := make([]container.ContainerID, 0, 1)
+	for _, status := range report.Scanned() {
+		scanned = append(scanned, status.ID())
+	}
+
+	assert.Equal(t, []container.ContainerID{restored.ID()}, scanned)
+}
+
+// TestUpdate_LeavesContainersUnderTemporaryName verifies that a session does
+// not update a container that recovery left under its temporary name, here
+// because a started container has its name. The session's filter leaves the
+// container out, and the strict client mock fails the test on any update call
+// or a second listing. The test builds the mock without the shared helper,
+// whose recovery listing finds nothing.
+func TestUpdate_LeavesContainersUnderTemporaryName(t *testing.T) {
+	t.Parallel()
+
+	running := containerfixture.WithContainerState(dockerContainer.State{Running: true})
+	renamed := modelfixture.Container(
+		containerfixture.WithName("/vpn-replaced-vpn-id"),
+		containerfixture.WithID("vpn-id"),
+		running,
+	)
+	holder := modelfixture.Container(containerfixture.WithName("/vpn"), containerfixture.WithID("other-vpn"), running)
+
+	client := mockUpdate.NewMockClient(t)
+	client.EXPECT().ListDependents(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{renamed}, nil).Once()
+	client.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).
+		Return([]*container.Container{renamed}, nil).Once()
+	client.EXPECT().ListContainersNamed(mock.Anything, container.NamePattern("vpn")).Return([]*container.Container{holder}, nil).Once()
+
+	log := newTestLogger(t)
+	filter, _, err := filters.BuildFilter(log, nil, nil, nil, nil, nil, nil, false, "")
+	require.NoError(t, err)
+
+	report, _, err := update(log, t.Context(), client, updateParams.Params{Filter: filter}, ratelimit.New())
+	require.NoError(t, err)
+	assert.Empty(t, report.Scanned())
+}
+
+// TestUpdate_OldInstanceLeavesContainersRenamed verifies that an old
+// Watchtower instance does not recover a container under its temporary name,
+// since the current instance may be replacing it. The strict client mock
+// fails the test on any inspect or rename.
+func TestUpdate_OldInstanceLeavesContainersRenamed(t *testing.T) {
+	t.Parallel()
+
+	const oldID = "01d0000000000000000000000000000000000000000000000000000000000000"
+
+	running := containerfixture.WithContainerState(dockerContainer.State{Running: true})
+	oldSelf := modelfixture.Container(
+		containerfixture.WithName("/watchtower-old-01d000000000"),
+		containerfixture.WithID(oldID),
+		containerfixture.WithLabels(map[string]string{labels.Watchtower: "true"}),
+		running,
+	)
+	renamed := modelfixture.Container(
+		containerfixture.WithName("/vpn-replaced-vpn-id"),
+		containerfixture.WithID("vpn-id"),
+		running,
+	)
+
+	client := newMockClient(t)
+	client.EXPECT().ListContainers(mock.Anything, mock.Anything).
+		Return([]*container.Container{oldSelf, renamed}, nil).Once()
+	client.EXPECT().ListLabeledContainers(mock.Anything, labels.Watchtower).
+		Return([]*container.Container{oldSelf}, nil).Once()
+	client.EXPECT().SetRestartPolicy(mock.Anything, oldSelf.ID(),
+		dockerContainer.RestartPolicy{Name: dockerContainer.RestartPolicyDisabled}).Return(nil).Once()
+
+	_, _, err := update(newTestLogger(t), t.Context(), client,
+		updateParams.Params{CurrentContainerID: container.ContainerID(oldID)}, ratelimit.New())
+	require.ErrorIs(t, err, errOldSelfDetected)
 }
 
 // TestCurrentOldInstance verifies that the current container is returned
@@ -173,7 +310,7 @@ func TestCurrentOldInstance(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Same(t, tt.want, currentOldInstance(tt.containers, tt.currentID))
+			assert.Same(t, tt.want, currentOldInstance(tt.containers, updateParams.Params{CurrentContainerID: tt.currentID}))
 		})
 	}
 }
@@ -365,25 +502,20 @@ func TestPlanRestarts(t *testing.T) {
 func TestPlanRestarts_rebinds(t *testing.T) {
 	t.Parallel()
 
-	// joining returns a container in the network namespace of vpn.
-	joining := func(name string, containerLabels map[string]string) *container.Container {
-		return modelfixture.Container(
-			containerfixture.WithName("/"+name),
-			containerfixture.WithID(name+"-id"),
-			containerfixture.WithNetworkMode("container:vpn"),
-			containerfixture.WithLabels(containerLabels),
-		)
-	}
-
 	t.Run("rebinds unmonitored, monitor-only and stopped dependents", func(t *testing.T) {
 		t.Parallel()
 
 		vpn := skipTestContainer("vpn-id", "vpn", nil)
 		vpn.SetStale(true)
 
-		excluded := joining("excluded", nil)
-		monitorOnly := joining("monitor-only", map[string]string{labels.MonitorOnly: "true"})
-		stopped := joining("stopped", nil)
+		excluded := vpnNetworkTestContainer("excluded", "excluded-id", nil)
+		monitorOnly := vpnNetworkTestContainer("monitor-only", "monitor-only-id", map[string]string{labels.MonitorOnly: "true"})
+		stopped := modelfixture.Container(
+			containerfixture.WithName("/stopped"),
+			containerfixture.WithID("stopped-id"),
+			containerfixture.WithNetworkMode("container:vpn"),
+			containerfixture.WithContainerState(dockerContainer.State{Status: dockerContainer.StateExited}),
+		)
 		other := skipTestContainer("other-id", "other", nil)
 
 		all := []*container.Container{vpn, other, excluded, monitorOnly}
@@ -394,7 +526,7 @@ func TestPlanRestarts_rebinds(t *testing.T) {
 		require.NoError(t, err)
 
 		client := mockUpdate.NewMockClient(t)
-		client.EXPECT().ListNetworkDependents(mock.Anything).
+		client.EXPECT().ListDependents(mock.Anything, all).
 			Return([]*container.Container{stopped}, nil).Once()
 
 		restarts, err := planRestarts(log, t.Context(), client, updateParams.Params{},
@@ -416,7 +548,7 @@ func TestPlanRestarts_rebinds(t *testing.T) {
 		vpn := skipTestContainer("vpn-id", "vpn", nil)
 		vpn.SetStale(true)
 
-		cyclic := joining("cyclic", nil)
+		cyclic := vpnNetworkTestContainer("cyclic", "cyclic-id", nil)
 		monitored := []*container.Container{vpn, cyclic}
 
 		log := newTestLogger(t)
@@ -424,7 +556,7 @@ func TestPlanRestarts_rebinds(t *testing.T) {
 		require.NoError(t, err)
 
 		client := mockUpdate.NewMockClient(t)
-		client.EXPECT().ListNetworkDependents(mock.Anything).Return(nil, nil).Once()
+		client.EXPECT().ListDependents(mock.Anything, mock.Anything).Return(nil, nil).Once()
 
 		// The session passes a cycle member in skipped. It keeps the image
 		// it runs, so it is still rebound rather than left on a removed
@@ -448,7 +580,7 @@ func TestPlanRestarts_rebinds(t *testing.T) {
 		graph, err := sorter.NewDependencyGraph(log, monitored, nil, false)
 		require.NoError(t, err)
 
-		// The strict mock fails on a call to ListNetworkDependents.
+		// The strict mock fails on a call to ListDependents.
 		restarts, err := planRestarts(log, t.Context(), mockUpdate.NewMockClient(t), updateParams.Params{},
 			rebuild.NewSession(nil, composeApply.NewClient(dockerConfig.Docker{})), &state.Progress{}, graph, monitored, monitored, nil)
 		require.NoError(t, err)
@@ -469,12 +601,179 @@ func TestPlanRestarts_rebinds(t *testing.T) {
 		require.NoError(t, err)
 
 		client := mockUpdate.NewMockClient(t)
-		client.EXPECT().ListNetworkDependents(mock.Anything).Return(nil, listErr).Once()
+		client.EXPECT().ListDependents(mock.Anything, mock.Anything).Return(nil, listErr).Once()
 
 		_, err = planRestarts(log, t.Context(), client, updateParams.Params{},
 			rebuild.NewSession(nil, composeApply.NewClient(dockerConfig.Docker{})), &state.Progress{}, graph, monitored, monitored, nil)
 		require.ErrorIs(t, err, listErr)
 	})
+}
+
+// TestPlanRestarts_protectsRunningDependents verifies that the plan treats a
+// running container in the network namespace of a stale container alike
+// whether the session's listing or the later listing of dependents returns
+// it. Podman's running filter leaves out a stopping container, which the later
+// listing then returns from outside the dependency graph. The plan rebinds an
+// ordinary container after the stale one and keeps the stale one in place for
+// a job run.
+func TestPlanRestarts_protectsRunningDependents(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []struct {
+		name      string
+		appLabels map[string]string
+		held      bool
+	}{
+		{name: "ordinary", appLabels: nil, held: false},
+		{name: "job run", appLabels: map[string]string{labels.JobID: "backup"}, held: true},
+	} {
+		for _, laterListing := range []bool{false, true} {
+			source := "session listing"
+			if laterListing {
+				source = "later listing"
+			}
+
+			t.Run(kind.name+" from the "+source, func(t *testing.T) {
+				t.Parallel()
+
+				// IDs unique to the subtest keep the process-wide warn-once
+				// record from hiding a hold's warning.
+				prefix := "protects-" + kind.name + "-" + source + "-"
+				vpn := skipTestContainer(prefix+"vpn-id", "vpn", nil)
+				app := vpnNetworkTestContainer("app", prefix+"app-id", kind.appLabels)
+				require.True(t, app.IsRunning())
+
+				log := newTestLogger(t)
+				config := updateParams.Params{}
+				progress := &state.Progress{}
+
+				vpn.SetStale(true)
+				progress.AddScanned(log, vpn, container.ImageID("sha256:new"), config)
+
+				monitored := []*container.Container{vpn}
+				all := []*container.Container{vpn}
+
+				var unmonitored, dependents []*container.Container
+				if laterListing {
+					dependents = []*container.Container{app}
+				} else {
+					all = append(all, app)
+					unmonitored = []*container.Container{app}
+				}
+
+				graph, err := sorter.NewDependencyGraph(log, monitored, unmonitored, false)
+				require.NoError(t, err)
+
+				client := mockUpdate.NewMockClient(t)
+				client.EXPECT().ListDependents(mock.Anything, all).Return(dependents, nil).Once()
+
+				restarts, err := planRestarts(log, t.Context(), client, config,
+					rebuild.NewSession(nil, composeApply.NewClient(dockerConfig.Docker{})), progress,
+					graph, all, monitored, nil)
+				require.NoError(t, err)
+
+				if kind.held {
+					assert.Empty(t, restarts)
+					assert.Equal(t, map[string]string{
+						"vpn": "a container that depends on it is not recreated: app",
+					}, reportErrors(progress.Report(log).Skipped()))
+
+					return
+				}
+
+				assert.Equal(t, []*container.Container{vpn, app}, restarts)
+				assert.True(t, app.IsRebinding())
+				assert.Empty(t, progress.Report(log).Skipped())
+			})
+		}
+	}
+}
+
+// TestPlanRestarts_keepsHeldContainers verifies that a container joined by a
+// job run or a Watchtower container stays out of the restarts with its
+// dependents and is reported as skipped with one warning.
+func TestPlanRestarts_keepsHeldContainers(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name          string
+		sidecarLabels map[string]string
+	}{
+		{name: "job run", sidecarLabels: map[string]string{labels.JobID: "backup"}},
+		{name: "watchtower", sidecarLabels: map[string]string{labels.Watchtower: "true"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Random IDs keep the process-wide warn-once record from hiding the
+			// warning when the test runs again in the same process.
+			vpn := skipTestContainer(containerfixture.RandomID(), "vpn", nil)
+			db := skipTestContainer(containerfixture.RandomID(), "db", nil)
+			app := skipTestContainer(containerfixture.RandomID(), "app", map[string]string{labels.DependsOn: "vpn"})
+			sidecar := vpnNetworkTestContainer("sidecar", containerfixture.RandomID(), tt.sidecarLabels)
+
+			monitored := []*container.Container{vpn, db, app}
+			all := []*container.Container{vpn, db, app, sidecar}
+
+			log, logs := logcapture.NewJSON(zerolog.DebugLevel)
+			config := updateParams.Params{}
+			progress := &state.Progress{}
+
+			for _, c := range []*container.Container{vpn, db} {
+				c.SetStale(true)
+				progress.AddScanned(log, c, container.ImageID("sha256:new"), config)
+			}
+
+			graph, err := sorter.NewDependencyGraph(log, monitored, []*container.Container{sidecar}, false)
+			require.NoError(t, err)
+
+			client := mockUpdate.NewMockClient(t)
+			client.EXPECT().ListDependents(mock.Anything, mock.Anything).Return(nil, nil).Once()
+
+			restarts, err := planRestarts(log, t.Context(), client, config,
+				rebuild.NewSession(nil, composeApply.NewClient(dockerConfig.Docker{})), progress,
+				graph, all, monitored, nil)
+			require.NoError(t, err)
+
+			assert.Equal(t, []*container.Container{db}, restarts)
+			assert.Equal(t, map[string]string{
+				"vpn": "a container that depends on it is not recreated: sidecar",
+			}, reportErrors(progress.Report(log).Skipped()))
+			assert.Equal(t, []string{logging.DependentNotRecreated}, logcapture.Messages(t, logs.String(), "warn"))
+		})
+	}
+}
+
+// TestPlanRestarts_holdsComposeServices verifies that a Git-monitored Compose
+// service joined by a running job run is held without a Compose apply.
+func TestPlanRestarts_holdsComposeServices(t *testing.T) {
+	t.Parallel()
+
+	// The applier has no expectations, so a Compose apply fails the test.
+	applier := mockRebuild.NewMockApplier(t)
+
+	config := updateParams.Params{Git: gitConfig.Defaults{Enable: true}}
+	progress := &state.Progress{}
+	members, session := staleComposeServices(t, config, progress, applier, composeService{name: "vpn"})
+
+	job := vpnNetworkTestContainer("job", "compose-held-job-id", map[string]string{labels.JobID: "backup"})
+	all := append(slices.Clone(members), job)
+
+	log := newTestLogger(t)
+	graph, err := sorter.NewDependencyGraph(log, members, []*container.Container{job}, false)
+	require.NoError(t, err)
+
+	client := mockUpdate.NewMockClient(t)
+	client.EXPECT().ListDependents(mock.Anything, mock.Anything).Return(nil, nil).Once()
+
+	restarts, err := planRestarts(log, t.Context(), client, config, session, progress,
+		graph, all, members, nil)
+	require.NoError(t, err)
+
+	assert.Empty(t, restarts)
+	assert.Equal(t, map[string]string{
+		"vpn": "a container that depends on it is not recreated: job",
+	}, reportErrors(progress.Report(log).Skipped()))
 }
 
 // TestPlanRestarts_rebindsComposeCreated verifies that a container a Compose
@@ -498,7 +797,9 @@ func TestPlanRestarts_rebindsComposeCreated(t *testing.T) {
 
 	// plan applies the services through an applier that reports newContainers,
 	// which the client returns on inspection, and plans the session's restarts
-	// with recreated, a stale container Watchtower recreates itself.
+	// with recreated, a stale container Watchtower recreates itself. Each old
+	// container runs in its replacement's network mode, so the test fails if
+	// a container Compose replaced counted as a running dependent.
 	plan := func(
 		t *testing.T,
 		recreated *container.Container,
@@ -508,11 +809,13 @@ func TestPlanRestarts_rebindsComposeCreated(t *testing.T) {
 		t.Helper()
 
 		applied := make([]composeApply.Container, 0, len(newContainers))
+		old := make([]composeService, 0, len(newContainers))
 
 		client := newMockClient(t)
 
 		for i, c := range newContainers {
 			applied = append(applied, composeApply.Container{Service: services[i], Name: c.Name(), ID: c.ID()})
+			old = append(old, composeService{name: services[i], networkMode: string(c.ContainerInfo().HostConfig.NetworkMode)})
 			client.EXPECT().GetContainer(mock.Anything, c.ID()).Return(c, nil).Once()
 		}
 
@@ -521,7 +824,7 @@ func TestPlanRestarts_rebindsComposeCreated(t *testing.T) {
 
 		config := updateParams.Params{Git: gitConfig.Defaults{Enable: true}}
 		progress := &state.Progress{}
-		members, session := staleComposeServices(t, config, progress, applier, services...)
+		members, session := staleComposeServices(t, config, progress, applier, old...)
 
 		recreated.SetStale(true)
 
@@ -538,7 +841,7 @@ func TestPlanRestarts_rebindsComposeCreated(t *testing.T) {
 		return restarts
 	}
 
-	t.Run("rebinds a joiner of a container Watchtower recreates", func(t *testing.T) {
+	t.Run("rebinds a network dependent of a container Watchtower recreates", func(t *testing.T) {
 		t.Parallel()
 
 		vpn := skipTestContainer("vpn-id", "vpn", nil)
@@ -550,7 +853,7 @@ func TestPlanRestarts_rebindsComposeCreated(t *testing.T) {
 		assert.True(t, app.IsRebinding())
 	})
 
-	t.Run("rebinds a joiner of a rebound container Compose created", func(t *testing.T) {
+	t.Run("rebinds a network dependent of a rebound container Compose created", func(t *testing.T) {
 		t.Parallel()
 
 		vpn := skipTestContainer("vpn-id", "vpn", nil)
@@ -563,7 +866,7 @@ func TestPlanRestarts_rebindsComposeCreated(t *testing.T) {
 		assert.True(t, worker.IsRebinding())
 	})
 
-	t.Run("leaves a joiner of an applied container alone", func(t *testing.T) {
+	t.Run("leaves a network dependent of an applied container alone", func(t *testing.T) {
 		t.Parallel()
 
 		db := skipTestContainer("db-id", "db", nil)
@@ -575,6 +878,102 @@ func TestPlanRestarts_rebindsComposeCreated(t *testing.T) {
 		assert.Equal(t, []*container.Container{db}, restarts)
 		assert.False(t, app.IsRebinding())
 	})
+}
+
+// TestPlanRestarts_rebindsToComposeReplacements verifies that the session
+// rebinds a container in the network namespace of a Compose-applied container
+// to its replacement after a failed apply that replaced it. An apply that
+// succeeded but left the service out of its result counts as replacing it too.
+// The replaced container stays out of the restarts. The session leaves the
+// other container alone when a failed apply reports the applied container
+// under its old ID, under its replacement's temporary name, or not at all,
+// since no replacement it could join is running then.
+func TestPlanRestarts_rebindsToComposeReplacements(t *testing.T) {
+	t.Parallel()
+
+	upFailed := errors.New("compose up: port is already allocated")
+
+	tests := []struct {
+		name string
+		// applied holds the containers the apply reports for the stale service.
+		applied     []composeApply.Container
+		err         error
+		wantRebound bool
+	}{
+		{
+			name:        "an apply that failed after replacing it",
+			applied:     []composeApply.Container{{Service: "vpn", Name: "/vpn", ID: "new-vpn-id"}},
+			err:         upFailed,
+			wantRebound: true,
+		},
+		{
+			// Compose creates a replacement under a temporary name and starts
+			// it after renaming it.
+			name:    "a failed apply that left its replacement unrenamed",
+			applied: []composeApply.Container{{Service: "vpn", Name: "/vpn-id_vpn", ID: "new-vpn-id"}},
+			err:     upFailed,
+		},
+		{
+			name:        "an apply whose result omits its service",
+			applied:     []composeApply.Container{},
+			wantRebound: true,
+		},
+		{
+			name:    "a failed apply that reports it unchanged",
+			applied: []composeApply.Container{{Service: "vpn", Name: "/vpn", ID: "vpn-id"}},
+			err:     upFailed,
+		},
+		{
+			name: "a failed apply that reports nothing",
+			err:  errors.New("load compose project: invalid compose file"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			applier := mockRebuild.NewMockApplier(t)
+			applier.EXPECT().Apply(mock.Anything, mock.Anything).Return(tt.applied, tt.err).Once()
+
+			config := updateParams.Params{Git: gitConfig.Defaults{Enable: true}}
+			progress := &state.Progress{}
+			members, session := staleComposeServices(t, config, progress, applier, composeService{name: "vpn"})
+
+			app := modelfixture.Container(
+				containerfixture.WithName("/app"),
+				containerfixture.WithID("app-id"),
+				containerfixture.WithNetworkMode("container:vpn"),
+			)
+
+			// The session inspects the container Compose created in place of
+			// the stale service's container, which joins nothing in the plan.
+			client := newMockClient(t)
+			client.EXPECT().GetContainer(mock.Anything, container.ContainerID("new-vpn-id")).
+				Return(modelfixture.Container(
+					containerfixture.WithName("/vpn"),
+					containerfixture.WithID("new-vpn-id"),
+				), nil).Maybe()
+
+			log := newTestLogger(t)
+			graph, err := sorter.NewDependencyGraph(log, members, nil, false)
+			require.NoError(t, err)
+
+			restarts, err := planRestarts(log, t.Context(), client, config, session, progress,
+				graph, append(slices.Clone(members), app), members, nil)
+			require.NoError(t, err)
+
+			if tt.wantRebound {
+				assert.Equal(t, []*container.Container{app}, restarts)
+				assert.True(t, app.IsRebinding())
+
+				return
+			}
+
+			assert.Empty(t, restarts)
+			assert.False(t, app.IsRebinding())
+		})
+	}
 }
 
 // TestInspectUnlisted verifies that only the containers the listing does not
@@ -663,4 +1062,60 @@ func TestInspectUnlisted(t *testing.T) {
 			[]*container.Container{listed})
 		assert.Empty(t, got)
 	})
+}
+
+// TestUpdate_warnsOnIgnoredScheduleLabel verifies that a session warns once
+// about a container whose schedule label has no effect because the
+// container-schedules option is off. Later sessions log it at debug. With the
+// option on, the label is in use, while a run-once session follows no
+// schedule either way.
+func TestUpdate_warnsOnIgnoredScheduleLabel(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		params updateParams.Params
+		// wantWarn is true when the first session warns.
+		wantWarn bool
+	}{
+		{name: "option off", params: updateParams.Params{}, wantWarn: true},
+		{name: "option on", params: updateParams.Params{ContainerSchedules: true}, wantWarn: false},
+		{name: "run-once", params: updateParams.Params{RunOnce: true}, wantWarn: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// The session warns about a problem once per process. A fresh ID
+			// keeps an earlier run from hiding this warning.
+			containers := []*container.Container{
+				skipTestContainer(containerfixture.RandomID(), "app", map[string]string{labels.Schedule: "0 0 4 * * *"}),
+				skipTestContainer(containerfixture.RandomID(), "db", map[string]string{labels.Schedule: ""}),
+				skipTestContainer(containerfixture.RandomID(), "cache", nil),
+			}
+
+			client := newMockClient(t)
+			client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return(containers, nil)
+			client.EXPECT().IsContainerStale(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(false, container.ImageID(""), "", nil)
+
+			session := func() []string {
+				log, buf := logcapture.NewJSON(zerolog.DebugLevel)
+
+				_, _, err := update(log, t.Context(), client, tt.params, ratelimit.New())
+				require.NoError(t, err)
+
+				return logcapture.Messages(t, buf.String(), "warn")
+			}
+
+			if tt.wantWarn {
+				assert.Equal(t, []string{logging.IgnoredScheduleLabel}, session())
+			} else {
+				assert.Empty(t, session())
+			}
+
+			assert.Empty(t, session(), "the label was warned about again")
+		})
+	}
 }

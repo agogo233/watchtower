@@ -15,6 +15,7 @@ import (
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	"github.com/nicholas-fedor/watchtower/internal/container/oci"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
 	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 	mockUpdate "github.com/nicholas-fedor/watchtower/internal/update/mocks"
@@ -82,7 +83,7 @@ func TestUpdate_ComposeDependencyCycle(t *testing.T) {
 			client := newMockClient(t)
 			client.EXPECT().ListContainers(mock.Anything, mock.Anything).
 				Return([]*container.Container{web, api, app}, nil).Once()
-			client.EXPECT().IsContainerStale(mock.Anything, mock.Anything, mock.Anything).
+			client.EXPECT().IsContainerStale(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Return(true, container.ImageID("sha256:new"), "", nil)
 			client.EXPECT().GetImageAnnotations(mock.Anything, mock.Anything).Return(oci.Annotations{}).Maybe()
 
@@ -92,7 +93,7 @@ func TestUpdate_ComposeDependencyCycle(t *testing.T) {
 				stopped []string
 			)
 
-			client.EXPECT().StopAndRemoveContainer(mock.Anything, mock.Anything, mock.Anything).
+			client.EXPECT().StopContainer(mock.Anything, mock.Anything, mock.Anything).
 				Run(func(_ context.Context, c *container.Container, _ time.Duration) {
 					mu.Lock()
 					defer mu.Unlock()
@@ -100,9 +101,10 @@ func TestUpdate_ComposeDependencyCycle(t *testing.T) {
 					stopped = append(stopped, c.Name())
 				}).
 				Return(nil).Maybe()
-			client.EXPECT().CreateContainer(mock.Anything, mock.Anything).Return(newID, nil).Maybe()
+			client.EXPECT().CreateContainer(mock.Anything, mock.Anything, mock.Anything).Return(newID, nil).Maybe()
+			client.EXPECT().RenameContainer(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 			client.EXPECT().StartContainerByID(mock.Anything, newID).Return(nil).Maybe()
-			client.EXPECT().GetContainer(mock.Anything, newID).Return(app, nil).Maybe()
+			client.EXPECT().RemoveContainer(mock.Anything, mock.Anything).Return(nil).Maybe()
 
 			report, _, err := update(newTestLogger(t), t.Context(), client,
 				updateParams.Params{UseComposeDependsOn: true}, ratelimit.New())
@@ -151,32 +153,42 @@ func TestUpdate_LinkToCycleMember(t *testing.T) {
 	client := newMockClient(t)
 	client.EXPECT().ListContainers(mock.Anything, mock.Anything).
 		Return([]*container.Container{db, e, c, replica}, nil).Once()
-	client.EXPECT().IsContainerStale(mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, ct *container.Container, _ updateConfig.Policy) (bool, container.ImageID, string, error) {
+	client.EXPECT().IsContainerStale(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, ct *container.Container, _ updateConfig.Policy, _ *auth.Session) (bool, container.ImageID, string, error) {
 			return ct.Name() == "c", container.ImageID("sha256:new"), "", nil
 		})
 	client.EXPECT().GetImageAnnotations(mock.Anything, mock.Anything).Return(oci.Annotations{}).Maybe()
-	client.EXPECT().StopAndRemoveContainer(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	client.EXPECT().StopContainer(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	client.EXPECT().RenameContainer(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	client.EXPECT().RemoveContainer(mock.Anything, mock.Anything).Return(nil).Maybe()
 
-	// Record the order in which containers are recreated.
-	var created []string
+	// Each replacement's ID is f followed by all but the last character of
+	// the ID of the container it replaces, which gives every container its
+	// own replacement ID and lets each start identify the replaced container.
+	replacementID := func(ct *container.Container) container.ContainerID {
+		return "f" + ct.ID()[:len(ct.ID())-1]
+	}
 
-	client.EXPECT().CreateContainer(mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, ct *container.Container) (container.ContainerID, error) {
-			created = append(created, ct.Name())
-
-			return ct.ID(), nil
+	client.EXPECT().CreateContainer(mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, ct *container.Container, _ string) (container.ContainerID, error) {
+			return replacementID(ct), nil
 		}).Maybe()
-	client.EXPECT().StartContainerByID(mock.Anything, mock.Anything).Return(nil).Maybe()
-	client.EXPECT().GetContainer(mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, id container.ContainerID) (*container.Container, error) {
+
+	// Record the order in which the replacements start. Any other start
+	// fails.
+	var started []string
+
+	client.EXPECT().StartContainerByID(mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, id container.ContainerID) error {
 			for _, ct := range []*container.Container{c, replica} {
-				if ct.ID() == id {
-					return ct, nil
+				if replacementID(ct) == id {
+					started = append(started, ct.Name())
+
+					return nil
 				}
 			}
 
-			return nil, errNoContainer
+			return errNoContainer
 		}).Maybe()
 
 	report, _, err := update(newTestLogger(t), t.Context(), client, updateParams.Params{}, ratelimit.New())
@@ -184,7 +196,7 @@ func TestUpdate_LinkToCycleMember(t *testing.T) {
 
 	assert.ElementsMatch(t, []string{"db", "e"}, reportNames(report.Skipped()), "both cycle members are skipped")
 	assert.Equal(t, []string{"c"}, reportNames(report.Updated()), "the stale container is updated")
-	assert.Equal(t, []string{"c", "db-1"}, created, "the dependent restarts after the container it depends on")
+	assert.Equal(t, []string{"c", "db-1"}, started, "the dependent restarts after the container it depends on")
 }
 
 // TestUpdate_HostConfigDependencyCycle verifies that a cycle closed by host
@@ -195,9 +207,10 @@ func TestUpdate_HostConfigDependencyCycle(t *testing.T) {
 	t.Parallel()
 
 	const (
-		appID = "a000000000000000000000000000000000000000000000000000000000000000"
-		vpnID = "b000000000000000000000000000000000000000000000000000000000000000"
-		webID = "c000000000000000000000000000000000000000000000000000000000000000"
+		appID    = "a000000000000000000000000000000000000000000000000000000000000000"
+		vpnID    = "b000000000000000000000000000000000000000000000000000000000000000"
+		webID    = "c000000000000000000000000000000000000000000000000000000000000000"
+		newWebID = "f000000000000000000000000000000000000000000000000000000000000000"
 	)
 
 	// hostContainer returns a running container with the given host config.
@@ -222,18 +235,20 @@ func TestUpdate_HostConfigDependencyCycle(t *testing.T) {
 	client := newMockClient(t)
 	client.EXPECT().ListContainers(mock.Anything, mock.Anything).
 		Return([]*container.Container{app, vpn, web}, nil).Once()
-	client.EXPECT().IsContainerStale(mock.Anything, mock.Anything, mock.Anything).
+	client.EXPECT().IsContainerStale(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(true, container.ImageID("sha256:new"), "", nil)
 	client.EXPECT().GetImageAnnotations(mock.Anything, mock.Anything).Return(oci.Annotations{}).Maybe()
 
 	var stopped []string
 
-	client.EXPECT().StopAndRemoveContainer(mock.Anything, mock.Anything, mock.Anything).
+	client.EXPECT().StopContainer(mock.Anything, mock.Anything, mock.Anything).
 		Run(func(_ context.Context, c *container.Container, _ time.Duration) { stopped = append(stopped, c.Name()) }).
 		Return(nil).Maybe()
-	client.EXPECT().CreateContainer(mock.Anything, mock.Anything).Return(container.ContainerID(webID), nil).Maybe()
-	client.EXPECT().StartContainerByID(mock.Anything, mock.Anything).Return(nil).Maybe()
-	client.EXPECT().GetContainer(mock.Anything, mock.Anything).Return(web, nil).Maybe()
+	client.EXPECT().CreateContainer(mock.Anything, mock.Anything, mock.Anything).Return(container.ContainerID(newWebID), nil).Maybe()
+	client.EXPECT().RenameContainer(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	// The strict mock fails on a start of any container but the replacement.
+	client.EXPECT().StartContainerByID(mock.Anything, container.ContainerID(newWebID)).Return(nil).Maybe()
+	client.EXPECT().RemoveContainer(mock.Anything, mock.Anything).Return(nil).Maybe()
 
 	report, _, err := update(newTestLogger(t), t.Context(), client, updateParams.Params{}, ratelimit.New())
 	require.NoError(t, err)

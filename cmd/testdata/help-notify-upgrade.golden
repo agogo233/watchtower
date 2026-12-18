@@ -11,6 +11,7 @@ Global Flags:
       --cert-path string                                         Path to TLS certificates
   -c, --cleanup[=true|false]                                     Remove previously used images after updating
       --compose-project stringArray                              Map a Compose project name to a project directory inside Watchtower (name=/path, repeatable)
+      --container-schedules[=true|false]                         Let a container's schedule label replace the schedule for that container
       --cooldown-delay string                                    Minimum time since image creation before allowing updates. Supports h, m, s, d (days), w (weeks), M (months) (e.g., 24h, 3d, 1w, 1M)
       --cpu-copy-mode string                                     CPU copy mode for container recreation, used for compatibility with Podman. Options: auto, full, none (default "auto")
   -d, --debug[=true|false]                                       Enable debug mode with verbose logging
@@ -85,6 +86,7 @@ Global Flags:
       --notification-log-stdout[=true|false]                     Write notification logs to stdout instead of logging (to stderr)
       --notification-msteams-hook string                         The MSTeams WebHook URL to send notifications to (DEPRECATED: Use --notification-url with a teams:// URL.)
       --notification-report[=true|false]                         Use the session report as the notification template data
+      --notification-report-skip-unchanged[=true|false]          Skip the report of an update session in which no container needs a notification
       --notification-skip-title[=true|false]                     Do not pass the title param to notifications
       --notification-slack-channel string                        A Slack channel ID which overrides the default channel of a legacy webhook. Example: C0123456789 (DEPRECATED: Use --notification-url with a slack:// or discord:// URL.)
       --notification-slack-hook-url string                       The Slack Hook URL to send notifications to (DEPRECATED: Use --notification-url with a slack:// or discord:// URL.)
@@ -113,6 +115,7 @@ Global Flags:
   -t, --stop-timeout duration                                    Timeout before a container is forcefully stopped (e.g., 30s, 1m, 5m) (default 30s)
   -v, --tlsverify[=true|false]                                   use TLS and verify the remote
       --trace[=true|false]                                       Enable trace mode with very verbose logging - caution, exposes credentials
+      --update-on-container-start[=true|false]                   Update each monitored container when it first starts, without waiting for the next scheduled run
       --update-on-start[=true|false]                             Perform an update check on startup, then continue with periodic updates
       --use-compose-depends-on[=true|false]                      Include Docker Compose depends_on label when determining container update order (default true)
       --warn-on-head-failure string                              When to warn about HEAD pull requests failing. Possible values: always, auto or never

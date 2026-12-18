@@ -2,6 +2,7 @@ package sorter
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -211,8 +212,8 @@ func TestDependencyGraph_CycleMembersLinkSources(t *testing.T) {
 		{
 			name: "legacy links in a Compose project",
 			containers: deploy(
-				deployed{name: "stack-app-1", project: "stack", service: "app", number: "1", links: []string{"db:db"}},
-				deployed{name: "stack-db-1", project: "stack", service: "db", number: "1", links: []string{"app:app"}},
+				deployed{name: "stack-app-1", project: "stack", service: "app", number: "1", links: []string{"stack-db-1:db"}},
+				deployed{name: "stack-db-1", project: "stack", service: "db", number: "1", links: []string{"stack-app-1:app"}},
 			),
 			want: []string{"stack-app-1", "stack-db-1"},
 		},
@@ -347,17 +348,6 @@ func TestDependencyGraph_Subgraph(t *testing.T) {
 			alone:  []string{"app->vpn"},
 		},
 		{
-			name: "volumes-from by name outside the subset",
-			all: deploy(
-				deployed{name: "app", volumesFrom: []string{"data:ro"}},
-				deployed{name: "data"},
-				deployed{name: "data-1"},
-			),
-			subset: []string{"app", "data-1"},
-			want:   []string{},
-			alone:  []string{"app->data-1"},
-		},
-		{
 			name: "volumes-from by Docker ID outside the subset",
 			all: deploy(
 				deployed{name: "app", volumesFrom: []string{dockerID("data") + ":ro"}},
@@ -379,17 +369,6 @@ func TestDependencyGraph_Subgraph(t *testing.T) {
 			useComposeDependsOn: true,
 			want:                []string{"stack-web-1->stack-api-2"},
 			alone:               []string{"stack-web-1->stack-api-2"},
-		},
-		{
-			name: "legacy link outside the subset in a Compose project",
-			all: deploy(
-				deployed{name: "stack-app-1", project: "stack", service: "app", number: "1", links: []string{"db:db"}},
-				deployed{name: "stack-db", project: "stack", service: "db"},
-				deployed{name: "stack-db-1", project: "stack", service: "db", number: "1"},
-			),
-			subset: []string{"stack-app-1", "stack-db-1"},
-			want:   []string{},
-			alone:  []string{"stack-app-1->stack-db-1"},
 		},
 	}
 
@@ -492,34 +471,30 @@ func TestDependencyGraph_Sort(t *testing.T) {
 // TestDependencyGraph_PlaceRebound verifies where rebound containers are
 // placed in the restart order. A rebound container or a container of the plan
 // directly follows the container whose network it joins, while the rest of
-// the plan keeps its order. A
-// dependency on Watchtower never moves a container after it, since its
-// self-update hands over to a new process. When only a dependency cycle is
-// left, a member of the cycle is released first, so a container that waits
-// for the cycle still follows the member it names.
+// the plan keeps its order. Watchtower containers come last even when
+// rebound. A dependency on Watchtower never moves a container after it, since
+// its self-update hands over to a new process. When only a dependency cycle
+// remains, PlaceRebound places one of its members first. A container that
+// waits for the cycle still follows the member it names.
 func TestDependencyGraph_PlaceRebound(t *testing.T) {
 	t.Parallel()
 
-	// rebound marks containers as rebound to the network namespace of
-	// provider and returns them with the joiners map PlaceRebound takes.
-	rebound := func(provider *container.Container, containers ...*container.Container) (
-		[]*container.Container, map[container.ContainerID][]*container.Container,
-	) {
+	// rebound marks containers as rebound and returns them.
+	rebound := func(containers ...*container.Container) []*container.Container {
 		for _, c := range containers {
 			c.SetRebinding(true)
 		}
 
-		return containers, map[container.ContainerID][]*container.Container{provider.ID(): containers}
+		return containers
 	}
 
 	tests := []struct {
 		name string
-		// deployment lists every container. The first ones named by plan
-		// restart, and the containers named by joining are rebound to the
-		// first container of plan.
+		// deployment lists every container. The ones plan names restart and
+		// the ones rebound names are rebound.
 		deployment []deployed
 		plan       []string
-		joining    []string
+		rebound    []string
 		// monitored makes the rebound containers members of the graph, as
 		// a monitor-only container is, so their labels resolve.
 		monitored bool
@@ -533,7 +508,7 @@ func TestDependencyGraph_PlaceRebound(t *testing.T) {
 				{name: "app", networkMode: "container:vpn"},
 			},
 			plan:    []string{"vpn", "db"},
-			joining: []string{"app"},
+			rebound: []string{"app"},
 			want:    []string{"vpn", "app", "db"},
 		},
 		{
@@ -544,7 +519,7 @@ func TestDependencyGraph_PlaceRebound(t *testing.T) {
 				{name: "monitor", networkMode: "container:vpn", dependsOn: "watchtower"},
 			},
 			plan:      []string{"vpn", "watchtower"},
-			joining:   []string{"monitor"},
+			rebound:   []string{"monitor"},
 			monitored: true,
 			want:      []string{"vpn", "monitor", "watchtower"},
 		},
@@ -560,7 +535,7 @@ func TestDependencyGraph_PlaceRebound(t *testing.T) {
 				{name: "b", networkMode: "container:vpn", volumesFrom: []string{"a"}},
 			},
 			plan:    []string{"vpn"},
-			joining: []string{"d", "a", "b"},
+			rebound: []string{"d", "a", "b"},
 			want:    []string{"vpn", "a", "d", "b"},
 		},
 		{
@@ -594,6 +569,29 @@ func TestDependencyGraph_PlaceRebound(t *testing.T) {
 			plan: []string{"vpn", "db", "watchtower"},
 			want: []string{"vpn", "db", "watchtower"},
 		},
+		{
+			name: "keeps a rebound Watchtower container last",
+			deployment: []deployed{
+				{name: "vpn"},
+				{name: "db"},
+				{name: "watchtower", networkMode: "container:vpn", watchtower: true},
+				{name: "app", networkMode: "container:vpn"},
+			},
+			plan:    []string{"vpn", "db"},
+			rebound: []string{"watchtower", "app"},
+			want:    []string{"vpn", "app", "db", "watchtower"},
+		},
+		{
+			name: "keeps a rebound Watchtower container last when nothing else moves",
+			deployment: []deployed{
+				{name: "vpn"},
+				{name: "db"},
+				{name: "watchtower", networkMode: "container:vpn", watchtower: true},
+			},
+			plan:    []string{"vpn", "db"},
+			rebound: []string{"watchtower"},
+			want:    []string{"vpn", "db", "watchtower"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -602,7 +600,7 @@ func TestDependencyGraph_PlaceRebound(t *testing.T) {
 
 			containers := deploy(tt.deployment...)
 			plan := pick(containers, tt.plan...)
-			monitored, unmonitored := plan, pick(containers, tt.joining...)
+			monitored, unmonitored := plan, pick(containers, tt.rebound...)
 
 			if tt.monitored {
 				monitored, unmonitored = containers, nil
@@ -611,9 +609,7 @@ func TestDependencyGraph_PlaceRebound(t *testing.T) {
 			graph, err := NewDependencyGraph(newTestLogger(t), monitored, unmonitored, false)
 			require.NoError(t, err)
 
-			joiners, byProvider := rebound(plan[0], pick(containers, tt.joining...)...)
-
-			assert.Equal(t, tt.want, containerNames(graph.PlaceRebound(plan, joiners, byProvider)))
+			assert.Equal(t, tt.want, containerNames(graph.PlaceRebound(plan, rebound(pick(containers, tt.rebound...)...))))
 		})
 	}
 
@@ -625,7 +621,7 @@ func TestDependencyGraph_PlaceRebound(t *testing.T) {
 		graph, err := NewDependencyGraph(newTestLogger(t), plan, nil, false)
 		require.NoError(t, err)
 
-		assert.Equal(t, plan, graph.PlaceRebound(plan, nil, nil))
+		assert.Equal(t, plan, graph.PlaceRebound(plan, nil))
 	})
 }
 
@@ -951,6 +947,75 @@ func TestDependencyGraph_Dependents(t *testing.T) {
 	}
 }
 
+// TestDependencyGraph_DependsOn verifies that graph links and host config
+// references count as dependencies, and that host config references also count
+// for containers outside the graph and for a target the graph was not given. A
+// full ID matches the container that has it, even an unmonitored one, and not a
+// container named like it.
+func TestDependencyGraph_DependsOn(t *testing.T) {
+	t.Parallel()
+
+	const ownerID = "25e75393800b5c450a6841212a3b92ed28fa35414a586dec9f2c8a520d4910c2"
+
+	monitored := deploy(
+		deployed{name: "app", dependsOn: "db"},
+		deployed{name: "db"},
+		deployed{name: "vpn"},
+		deployed{name: "sidecar", networkMode: "container:" + ownerID},
+		deployed{name: ownerID},
+	)
+	unmonitored := deploy(
+		deployed{name: "proxy", networkMode: "container:vpn"},
+		deployed{name: "web", links: []string{"/db:/web/db"}},
+		deployed{name: "backup", volumesFrom: []string{"db:ro"}},
+		deployed{name: "other"},
+		deployed{name: "owner", id: ownerID},
+		deployed{name: "worker", links: []string{"/cache:/worker/cache"}},
+	)
+
+	graph, err := NewDependencyGraph(newTestLogger(t), monitored, unmonitored, false)
+	require.NoError(t, err)
+
+	all := slices.Concat(monitored, unmonitored)
+
+	tests := []struct {
+		name   string
+		c      string
+		target string
+		want   bool
+	}{
+		{name: "link in the graph", c: "app", target: "db", want: true},
+		{name: "reverse of a link", c: "db", target: "app", want: false},
+		{name: "network mode outside the graph", c: "proxy", target: "vpn", want: true},
+		{name: "legacy link outside the graph", c: "web", target: "db", want: true},
+		{name: "volumes-from outside the graph", c: "backup", target: "db", want: true},
+		{name: "no dependency", c: "other", target: "db", want: false},
+		{name: "full ID owned by an unmonitored container", c: "sidecar", target: "owner", want: true},
+		{name: "container named like a full ID another container owns", c: "sidecar", target: ownerID, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := pick(all, tt.c)
+			target := pick(all, tt.target)
+
+			require.Len(t, c, 1)
+			require.Len(t, target, 1)
+
+			assert.Equal(t, tt.want, graph.DependsOn(c[0], target[0]))
+		})
+	}
+
+	impostor := pick(all, ownerID)
+	require.Len(t, impostor, 1)
+	assert.Empty(t, graph.Dependents(impostor[0]), "the graph adds no edge to a container named like a full ID")
+
+	cache := deployed{name: "cache"}.container()
+	assert.True(t, graph.DependsOn(pick(all, "worker")[0], cache), "a target the graph was not given")
+}
+
 // TestDependencyGraph_UnresolvedDependsOn verifies that a Watchtower
 // depends-on entry is reported when it names no container, and is not
 // reported when it names a container, an unmonitored container by name or
@@ -1179,6 +1244,59 @@ func TestDependencyGraph_HostConfigBesideLabels(t *testing.T) {
 			t.Parallel()
 
 			assert.ElementsMatch(t, tt.want, graphEdges(t, tt.containers, nil, tt.useComposeDependsOn))
+		})
+	}
+}
+
+// TestDependencyGraph_HostConfigNamesExactly verifies that a network mode,
+// legacy link or volumes-from that refers to a container that isn't listed
+// doesn't add an edge, even when a listed container has a replica or Compose
+// service of that name. Docker stores these as the full name or ID of the
+// container they use.
+func TestDependencyGraph_HostConfigNamesExactly(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		containers []*container.Container
+	}{
+		{
+			name: "legacy link beside a service of another project",
+			containers: deploy(
+				deployed{name: "app", links: []string{"/db:/app/db"}},
+				deployed{name: "other-db-1", project: "other", service: "db", number: "1"},
+			),
+		},
+		{
+			name: "legacy link from a Compose container beside a service of its own project",
+			containers: deploy(
+				deployed{name: "stack-app-1", project: "stack", service: "app", number: "1", links: []string{"/db:/stack-app-1/db"}},
+				deployed{name: "stack-db-1", project: "stack", service: "db", number: "1"},
+			),
+		},
+		{
+			name: "network mode beside a service of another project",
+			containers: deploy(
+				deployed{name: "app", networkMode: "container:vpn"},
+				deployed{name: "other-vpn-1", project: "other", service: "vpn", number: "1"},
+			),
+		},
+		{
+			name: "volumes-from beside a replica",
+			containers: deploy(
+				deployed{name: "app", volumesFrom: []string{"data:ro"}},
+				deployed{name: "data-1"},
+			),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, useComposeDependsOn := range []bool{true, false} {
+				assert.Empty(t, graphEdges(t, tt.containers, nil, useComposeDependsOn))
+			}
 		})
 	}
 }

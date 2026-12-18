@@ -19,7 +19,10 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/settings/config/client"
 	"github.com/nicholas-fedor/watchtower/internal/settings/config/docker"
 	"github.com/nicholas-fedor/watchtower/internal/settings/config/git"
+	"github.com/nicholas-fedor/watchtower/internal/settings/config/mode"
+	"github.com/nicholas-fedor/watchtower/internal/settings/config/notify"
 	"github.com/nicholas-fedor/watchtower/internal/settings/config/registry"
+	"github.com/nicholas-fedor/watchtower/internal/settings/config/schedule"
 	"github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 	"github.com/nicholas-fedor/watchtower/internal/settings/flags/spec"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/logcapture"
@@ -106,6 +109,53 @@ func TestLoad_CompatReachesClientOptions(t *testing.T) {
 	opts := cfg.ClientOptions()
 	assert.Equal(t, "full", opts.CPUCopyMode)
 	assert.True(t, opts.DisableMemorySwappiness)
+}
+
+// TestConfig_ClientOptions_orchestratorEnvironment verifies the settings an
+// ephemeral orchestrator inherits under their flags' environment keys. The
+// debug option sets the level, and NO_COLOR appears when color is off.
+func TestConfig_ClientOptions_orchestratorEnvironment(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "defaults",
+			args: nil,
+			want: []string{
+				"WATCHTOWER_REMOVE_VOLUMES=false",
+				"WATCHTOWER_CPU_COPY_MODE=auto",
+				"WATCHTOWER_DISABLE_MEMORY_SWAPPINESS=false",
+				"WATCHTOWER_LOG_LEVEL=info",
+				"WATCHTOWER_LOG_FORMAT=auto",
+			},
+		},
+		{
+			name: "every option set",
+			args: []string{
+				"--remove-volumes", "--cpu-copy-mode", "none", "--disable-memory-swappiness",
+				"--debug", "--log-format", "json", "--no-color",
+			},
+			want: []string{
+				"WATCHTOWER_REMOVE_VOLUMES=true",
+				"WATCHTOWER_CPU_COPY_MODE=none",
+				"WATCHTOWER_DISABLE_MEMORY_SWAPPINESS=true",
+				"WATCHTOWER_LOG_LEVEL=debug",
+				"WATCHTOWER_LOG_FORMAT=json",
+				"NO_COLOR=1",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, _, err := Load(newNopLogger(), newParsedCommand(t, tt.args...), nil)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.want, cfg.ClientOptions().OrchestratorEnv)
+		})
+	}
 }
 
 func TestLoad_RollingRestartWithMonitorOnly(t *testing.T) {
@@ -455,12 +505,20 @@ func TestLoadCompat(t *testing.T) {
 }
 
 func TestLoadSchedule(t *testing.T) {
-	values := parsedValues(t, "--interval", "120", "--schedule", "0 0 * * *", "--update-on-start")
+	values := parsedValues(t,
+		"--interval", "120",
+		"--schedule", "0 0 * * *",
+		"--update-on-start",
+		"--update-on-container-start",
+		"--container-schedules",
+	)
 
 	got := loadSchedule(values)
 	assert.Equal(t, 120, got.IntervalSeconds)
 	assert.Equal(t, "0 0 * * *", got.Spec)
 	assert.True(t, got.UpdateOnStart)
+	assert.True(t, got.UpdateOnContainerStart)
+	assert.True(t, got.ContainerSchedules)
 }
 
 func TestLoadMode(t *testing.T) {
@@ -691,6 +749,7 @@ func TestLoadNotify(t *testing.T) {
 		"--notification-template", "{{.Title}}",
 		"--notification-template-file", "/tpl.tmpl",
 		"--notification-report",
+		"--notification-report-skip-unchanged",
 		"--notification-split-by-container",
 		"--notification-skip-title",
 		"--notification-log-stdout",
@@ -724,6 +783,7 @@ func TestLoadNotify(t *testing.T) {
 	assert.Equal(t, "{{.Title}}", got.Template)
 	assert.Equal(t, "/tpl.tmpl", got.TemplateFile)
 	assert.True(t, got.Report)
+	assert.True(t, got.ReportSkipUnchanged)
 	assert.True(t, got.SplitByContainer)
 	assert.True(t, got.SkipTitle)
 	assert.True(t, got.LogStdout)
@@ -756,8 +816,6 @@ func TestLoadLogging(t *testing.T) {
 		got := loadLogging(values)
 		assert.Equal(t, "json", got.Format)
 		assert.Equal(t, "debug", got.Level)
-		assert.True(t, got.Debug)
-		assert.True(t, got.Trace)
 		assert.True(t, got.NoColor)
 	})
 
@@ -943,6 +1001,44 @@ func TestValidate(t *testing.T) {
 		{
 			name: "include-stopped alone",
 			cfg:  Config{Client: client.Client{IncludeStopped: true}},
+		},
+		{
+			name:  "report-skip-unchanged without report warns",
+			cfg:   Config{Notify: notify.Notify{ReportSkipUnchanged: true}},
+			warns: []string{"Notification-report-skip-unchanged has no effect without notification-report"},
+		},
+		{
+			name: "report-skip-unchanged with report",
+			cfg:  Config{Notify: notify.Notify{Report: true, ReportSkipUnchanged: true}},
+		},
+		{
+			name:  "report-skip-unchanged with split-by-container warns",
+			cfg:   Config{Notify: notify.Notify{Report: true, ReportSkipUnchanged: true, SplitByContainer: true}},
+			warns: []string{"Notification-report-skip-unchanged has no effect with notification-split-by-container"},
+		},
+		{
+			name: "update-on-container-start with run-once warns",
+			cfg: Config{
+				Schedule: schedule.Schedule{UpdateOnContainerStart: true},
+				Mode:     mode.Mode{RunOnce: true},
+			},
+			warns: []string{"Update-on-container-start has no effect with run-once"},
+		},
+		{
+			name: "update-on-container-start alone",
+			cfg:  Config{Schedule: schedule.Schedule{UpdateOnContainerStart: true}},
+		},
+		{
+			name: "container-schedules with run-once warns",
+			cfg: Config{
+				Schedule: schedule.Schedule{ContainerSchedules: true},
+				Mode:     mode.Mode{RunOnce: true},
+			},
+			warns: []string{"Container-schedules has no effect with run-once"},
+		},
+		{
+			name: "container-schedules alone",
+			cfg:  Config{Schedule: schedule.Schedule{ContainerSchedules: true}},
 		},
 	}
 

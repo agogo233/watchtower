@@ -12,21 +12,15 @@ import (
 
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	updateParams "github.com/nicholas-fedor/watchtower/internal/update/params"
-	"github.com/nicholas-fedor/watchtower/internal/update/selfupdate"
 )
 
 // Errors for replacing a container that others join.
 var (
-	// errNotRestored indicates that a container whose replacement failed could not be restored.
-	errNotRestored = errors.New("could not restore the container")
-	// errRebindNotStopped indicates that a container joining another's network namespace could not be stopped.
-	errRebindNotStopped = errors.New("could not stop a container that joins its network")
-	// errGroupKept indicates that a container was left as it was because the container whose network its group
-	// joins was not replaced.
-	errGroupKept = errors.New("left in place with the container whose network its group joins")
-	// errReplacementKept indicates that a container whose removal failed could not be inspected, so its
-	// replacement was kept.
-	errReplacementKept = errors.New("could not tell whether the container was removed, so its replacement was kept")
+	// errRebindNotStopped indicates that Watchtower could not stop a container that needs another container to start.
+	errRebindNotStopped = errors.New("could not stop a container that needs it")
+	// errGroupKept indicates that Watchtower left a rebound container in place because a container it needs stays in
+	// place.
+	errGroupKept = errors.New("left in place with the container it needs")
 )
 
 // networkGroups splits containers in restart order into groups.
@@ -35,7 +29,9 @@ var (
 // container that joins its network namespace or that of another member. A
 // rebound container placed after a container it waits for keeps its group,
 // which then also holds the containers in between. A rebound container whose
-// network container is not in the list starts a group of its own.
+// network container is not in the list starts a group of its own. So does a
+// rebound Watchtower container, which its self-update replaces after the
+// others.
 //
 // Parameters:
 //   - containers: Containers in restart order.
@@ -48,7 +44,7 @@ func networkGroups(containers []*container.Container) [][]*container.Container {
 
 	for i, c := range containers {
 		joined := -1
-		if c.IsRebinding() {
+		if c.IsRebinding() && !c.IsWatchtower() {
 			joined = slices.IndexFunc(containers[:i], c.JoinsNetworkOf)
 		}
 
@@ -82,11 +78,12 @@ func networkGroups(containers []*container.Container) [][]*container.Container {
 // restart replaces together.
 //
 // Each span starts with a network group and runs through the last later
-// group with a container that joins the network namespace of a container in
-// the span, together with the groups in between. So a monitored container
-// stops before the container it joins is removed, while each group keeps its
-// own replacement. Watchtower's own containers never extend a span, since
-// they restart last.
+// group with a container that can't start without a container in the span,
+// together with the groups between them. Such a container joins that
+// container's network namespace or has a legacy link to it. It then stops
+// before Watchtower removes the container it needs, while each group still
+// gets a replacement of its own. Watchtower's own containers never extend a
+// span, since they restart last.
 //
 // Parameters:
 //   - containers: Containers in restart order.
@@ -102,14 +99,14 @@ func rollingSpans(containers []*container.Container) [][]*container.Container {
 		next := first + 1
 
 		// A later group extends the span through itself when one of its
-		// containers joins a container already in the span.
+		// containers needs a container already in the span.
 		for i, groupEnd := next, end; i < len(groups); i++ {
 			groupEnd += len(groups[i])
 
-			joins := slices.ContainsFunc(groups[i], func(c *container.Container) bool {
-				return !c.IsWatchtower() && slices.ContainsFunc(containers[start:end], c.JoinsNetworkOf)
+			needs := slices.ContainsFunc(groups[i], func(c *container.Container) bool {
+				return !c.IsWatchtower() && slices.ContainsFunc(containers[start:end], c.NeedsRunning)
 			})
-			if joins {
+			if needs {
 				end, next = groupEnd, i+1
 			}
 		}
@@ -124,103 +121,88 @@ func rollingSpans(containers []*container.Container) [][]*container.Container {
 // stopGroup stops a container and the containers after it in its group and
 // records the outcomes.
 //
-// A container that others join is replaced before they are stopped, unless
-// its host config names one of the earlier containers. That one is recreated
-// after the group stops. A replacement created now would stay bound to the
-// removed one. Otherwise each member stops on its own, in reverse order, until
-// a member that joins another member cannot be stopped. The members before it
-// then stay as they are and are skipped, and a running one that could not be
-// stopped starts again.
+// A container that others join gets its replacement before they stop, unless
+// its host config refers to one of the earlier containers. Watchtower
+// recreates that container after the group stops, since a replacement created
+// now would stay bound to the old earlier container. Otherwise each member
+// stops on its own, in reverse order, until Watchtower cannot stop a member
+// that joins another member. Watchtower then skips the members before it and
+// leaves them untouched, and a running member it could not stop starts again.
 //
 // Parameters:
 //   - log: Session logger.
 //   - ctx: Context for cancellation and timeouts.
 //   - group: The container, followed by the rest of its group.
-//   - earlier: The containers before the group that are not recreated yet.
-//   - later: The containers after the group, stopped already.
+//   - containers: The containers in restart order, which hold the group.
 //   - client: Container client for Docker operations.
 //   - config: Update options specifying stop timeout and other behaviors.
 //   - failed: Receives the error of each container that failed.
-//   - stopped: Receives each container that was stopped and removed with the
-//     replacement already created for it, empty when none was created.
+//   - stepped: Receives the replacement of each container that stopped and
+//     stepped aside.
 func stopGroup(
 	log *zerolog.Logger,
 	ctx context.Context,
-	group, earlier, later []*container.Container,
+	group, containers []*container.Container,
 	client Client,
 	config updateParams.Params,
 	failed map[container.ContainerID]error,
-	stopped map[container.ContainerID]container.ContainerID,
+	stepped map[container.ContainerID]*containerReplacement,
 ) {
 	head := group[0]
 
-	if len(group) > 1 && head.ToRestart() && len(head.CreateConfigTargets(earlier)) == 0 {
-		stopNetworkGroup(log, ctx, group, later, client, config, failed, stopped)
+	if len(group) > 1 && head.ToRestart() && !head.IsWatchtower() && createsEarly(head, containers) {
+		stopNetworkGroup(log, ctx, group, containers, client, config, failed, stepped)
 
 		return
 	}
 
 	// The container comes last in reverse order, and it joins no member, so
 	// it never keeps the group in place.
-	stopMembers(log, ctx, group, group, client, config, failed, stopped)
+	stopMembers(log, ctx, group, group, containers, client, config, failed, stepped)
 }
 
-// stopNetworkGroup replaces a container and stops the rest of its group.
+// stopNetworkGroup gives a container its replacement and stops the rest of
+// its group.
 //
 // The members that do not reach the container only through rebound
 // containers stop first, in reverse order, each right after its pre-update
 // command. Watchtower recreates them in any case, so they stop as they would
 // without the replacement. The container's own pre-update command runs after
-// them. The container then steps aside under a temporary name so its
-// replacement can be created under its own name. Only then are the rebound
-// containers that reach it stopped, in reverse order, followed by the
-// container. From then on each stop runs to its end even when the update is
-// canceled, since Docker finishes a stop it has begun. A container gone before
-// it steps aside is skipped, while one gone after its replacement exists
-// counts as removed.
+// them. Watchtower then creates its replacement while it still runs, and
+// after that stops the rebound containers that reach it, in reverse order,
+// followed by the container itself. From then on each stop runs to its end
+// even when a stop signal cancels the update, since Docker finishes a stop it
+// has begun. Watchtower skips a container that disappears before its
+// replacement exists.
 //
-// A member that joins another member and cannot be stopped before the
-// replacement exists leaves the container in place. When one of these steps
-// fails after the replacement exists, the replacement is undone:
-//   - stopping a member that joins another member
-//   - removing the container, when the container still exists
-//
-// A container the daemon removed although its removal failed counts as
-// removed. When it cannot be inspected either, the replacement is kept and the
-// container fails, since removing the replacement could leave neither.
-//
-// The replacement is then removed. The container takes its name back and
-// starts again if it was running. Members already removed are recreated
-// against it, as are the containers after the group that join it. A member
-// that could not be stopped starts again if it was running, and the members
-// not reached yet are skipped. A member that joins no other member and cannot
-// be stopped fails on its own.
+// When the create fails, Watchtower leaves the container and the rebound
+// members that reach it untouched. It does the same when a member that joins
+// another member does not stop, after it removes the replacement. That
+// member starts again if it ran before the update, and Watchtower skips the
+// members it has not stopped yet. When the container itself cannot step aside, it starts again
+// and Watchtower recreates the members already stopped against it.
 //
 // Parameters:
 //   - log: Session logger.
 //   - ctx: Context for cancellation and timeouts.
 //   - group: The container, followed by the rest of its group.
-//   - later: The containers after the group, stopped already.
+//   - containers: The containers in restart order, which hold the group.
 //   - client: Container client for Docker operations.
 //   - config: Update options specifying stop timeout and other behaviors.
 //   - failed: Receives the error of each container that failed.
-//   - stopped: Receives each container that was stopped and removed, with the
-//     replacement already created for the container others join.
+//   - stepped: Receives the replacement of each container that stopped and
+//     stepped aside.
 func stopNetworkGroup(
 	log *zerolog.Logger,
 	ctx context.Context,
-	group, later []*container.Container,
+	group, containers []*container.Container,
 	client Client,
 	config updateParams.Params,
 	failed map[container.ContainerID]error,
-	stopped map[container.ContainerID]container.ContainerID,
+	stepped map[container.ContainerID]*containerReplacement,
 ) {
 	head := group[0]
 	reaching, others := splitReaching(group)
-
-	// A failed replacement is undone before any of these is recreated, so
-	// each one that joins the container must still find it.
-	joiners := slices.Concat(group[1:], later)
 
 	clogVal := log.With().
 		Str("container", head.Name()).
@@ -228,62 +210,35 @@ func stopNetworkGroup(
 		Logger()
 	clog := &clogVal
 
-	if !stopMembers(log, ctx, group, others, client, config, failed, stopped) {
+	if !stopMembers(log, ctx, group, others, containers, client, config, failed, stepped) {
 		return
 	}
 
-	// The container steps aside only while the update runs, since nothing
-	// after that point is cut short.
+	// Watchtower creates the replacement while the update still runs, since
+	// a stop signal cancels none of the steps after that point.
 	if ctx.Err() != nil {
-		skipCanceled(log, ctx, group, failed, stopped)
+		skipCanceled(log, ctx, group, failed, stepped)
 
 		return
 	}
 
-	clog.Debug().Msg("Stopping container for restart")
-
-	err := prepareStop(log, ctx, head, client, config)
+	replacement, err := prepareReplacement(log, ctx, head, containers, client, config, stepped)
 	if err != nil {
 		failed[head.ID()] = err
-		keepMembers(group, failed, stopped)
-
-		return
-	}
-
-	// Podman refuses to remove a container whose namespace others join, so
-	// they are removed first. The container keeps running under another name
-	// until its replacement exists, so a failure can still restore it.
-	// A container gone by now is skipped with the rest of its group left
-	// alone.
-	rename, err := selfupdate.RenameForReplacement(ctx, client, head, head.ReplacedName())
-	if err != nil {
-		failed[head.ID()] = abandonStop(log, client, head, err, "Failed to rename container aside for its replacement")
-		keepMembers(group, failed, stopped)
-
-		return
-	}
-
-	createCtx, cancelCreate := context.WithTimeout(context.WithoutCancel(ctx), config.CreateStartTimeout())
-	defer cancelCreate()
-
-	newID, err := client.CreateContainer(createCtx, head)
-	if err != nil {
-		clog.Debug().Err(err).Msg("Failed to create container")
-
-		failed[head.ID()] = restoreReplaced(clog, ctx, client, head, &rename, "", joiners, config, err)
-		keepMembers(group, failed, stopped)
+		keepMembers(group, failed, stepped)
 
 		return
 	}
 
 	for _, member := range slices.Backward(reaching) {
 		// A container still joined to the old namespace would lose its
-		// network with it, so the replacement is undone instead. Once the
-		// replacement exists, the group finishes or is restored even when the
-		// update is canceled. The stop bounds itself, and this bound covers
-		// the steps before it, such as the copy-file snapshot.
+		// network with it, and Watchtower drops the replacement instead. Once
+		// the replacement exists, Watchtower finishes the group or leaves it
+		// untouched even when a stop signal cancels the update. The stop
+		// bounds itself, and this bound covers the steps before it, such as
+		// the copy-file snapshot.
 		prepareCtx, cancelPrepare := context.WithTimeout(context.WithoutCancel(ctx), config.DetachedTimeout())
-		err = stopOne(log, prepareCtx, group, member, client, config, failed, stopped)
+		err = stopOne(log, prepareCtx, group, member, containers, client, config, failed, stepped)
 
 		cancelPrepare()
 
@@ -291,139 +246,38 @@ func stopNetworkGroup(
 			continue
 		}
 
-		heldBy(group, member, err, failed, stopped)
-		failed[head.ID()] = restoreReplaced(clog, ctx, client, head, &rename, newID, joiners, config, failed[head.ID()])
+		heldBy(group, member, err, failed, stepped)
 
-		// The member starts again only once the namespace it joins is restored.
-		startAgain(ctx, member, client, config, failed, err)
+		// The head has not stepped aside yet, which leaves the discard no
+		// rename back that could fail.
+		_ = replacement.discard(clog, ctx, client, config)
+
+		// The member starts again in the namespace it still joins.
+		startErr := startAgain(ctx, member, client, config)
+		if startErr != nil {
+			failed[member.ID()] = errors.Join(err, startErr)
+		}
 
 		return
 	}
 
-	// A container already gone counts as removed, since its replacement
-	// exists. So does one the daemon removed although the removal failed,
-	// such as when the removal outlasted its bound.
-	err = stopAndRemove(log, ctx, head, client, config)
-	if err != nil && !errors.Is(err, errContainerGone) {
-		exists, inspectErr := stillExists(ctx, client, head, config)
-
-		switch {
-		case inspectErr != nil:
-			// Removing the replacement could leave neither container, so
-			// it stays for the container to be recovered by hand.
-			failed[head.ID()] = fmt.Errorf("%w: %w", errReplacementKept, errors.Join(err, inspectErr))
-
-			return
-		case exists:
-			failed[head.ID()] = restoreReplaced(clog, ctx, client, head, &rename, newID, joiners, config, err)
-
-			return
-		default:
-		}
-	}
-
-	stopped[head.ID()] = newID
-
-	clog.Debug().Msg("Stopped container")
-}
-
-// restoreReplaced undoes the replacement of a container that steps aside for
-// it, so the container keeps its name and runs as before.
-//
-// After the replacement is removed, the container takes its name back. It is
-// started when it was running, under its temporary name when the rename
-// fails. The joiners that name it then name it by ID, so those recreated
-// against it still find it. These steps keep ctx's values but not its
-// cancellation. The rename and the start each get the stop timeout plus 30
-// seconds. A failed removal shows as a failed rename.
-//
-// Parameters:
-//   - log: Logger that names the container.
-//   - ctx: The update's context.
-//   - client: Container client for Docker operations.
-//   - source: The container that stepped aside.
-//   - rename: The rename of source to its temporary name.
-//   - newID: The replacement, empty when it was not created.
-//   - joiners: The containers that may be recreated against source.
-//   - config: Update options. The removal waits up to the stop timeout.
-//   - cause: The error that failed the replacement.
-//
-// Returns:
-//   - error: cause, joined with the steps that failed when the container
-//     could not be restored.
-func restoreReplaced(
-	log *zerolog.Logger,
-	ctx context.Context,
-	client Client,
-	source *container.Container,
-	rename *selfupdate.TemporaryRename,
-	newID container.ContainerID,
-	joiners []*container.Container,
-	config updateParams.Params,
-	cause error,
-) error {
-	var restoreErrs []error
-
-	err := rename.Rollback(log, ctx, client, newID, config)
+	err = replacement.stepAside(clog, ctx, client, config)
 	if err != nil {
-		restoreErrs = append(restoreErrs, err)
+		failed[head.ID()] = err
 
-		for _, joiner := range joiners {
-			if joiner.JoinsNetworkOf(source) {
-				joiner.SetNetworkContainer(string(source.ID()))
+		if !isSkip(err) {
+			startErr := startAgain(ctx, head, client, config)
+			if startErr != nil {
+				failed[head.ID()] = errors.Join(err, startErr)
 			}
 		}
+
+		return
 	}
 
-	// Starting a container that still runs does nothing. A container left
-	// under its temporary name is started too, so it keeps running.
-	if source.IsRunning() {
-		startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), config.DetachedTimeout())
-		defer cancel()
+	stepped[head.ID()] = replacement
 
-		err = client.StartContainerByID(startCtx, source.ID())
-		if err != nil {
-			restoreErrs = append(restoreErrs, err)
-		}
-	}
-
-	if len(restoreErrs) > 0 {
-		return fmt.Errorf("%w, and %w: %w", cause, errNotRestored, errors.Join(restoreErrs...))
-	}
-
-	log.Debug().Msg("Restored container after its replacement failed")
-
-	return cause
-}
-
-// stillExists reports whether a container whose removal failed still exists.
-//
-// The inspect keeps ctx's values but not its cancellation and gets the stop
-// timeout plus 30 seconds.
-//
-// Parameters:
-//   - ctx: The update's context.
-//   - client: Container client for Docker operations.
-//   - c: The container whose removal failed.
-//   - config: Update options holding the stop timeout.
-//
-// Returns:
-//   - bool: True when the daemon still has c.
-//   - error: The inspect's error when it cannot tell, nil otherwise.
-func stillExists(ctx context.Context, client Client, c *container.Container, config updateParams.Params) (bool, error) {
-	inspectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), config.DetachedTimeout())
-	defer cancel()
-
-	_, err := client.GetContainer(inspectCtx, c.ID())
-
-	switch {
-	case err == nil:
-		return true, nil
-	case cerrdefs.IsNotFound(err):
-		return false, nil
-	default:
-		return false, err //nolint:wrapcheck // The client's error already names the failed inspect.
-	}
+	clog.Debug().Msg("Stopped container")
 }
 
 // stopMembers stops members of a group in reverse order.
@@ -439,34 +293,40 @@ func stillExists(ctx context.Context, client Client, c *container.Container, con
 //   - ctx: Context for cancellation and timeouts.
 //   - group: The container, followed by the rest of its group.
 //   - members: The members to stop, in group order.
+//   - containers: The containers in restart order, which hold the group.
 //   - client: Container client for Docker operations.
 //   - config: Update options specifying stop timeout and other behaviors.
 //   - failed: Receives the error of each container that failed or was
 //     skipped.
-//   - stopped: Receives each member that was stopped and removed.
+//   - stepped: Receives the replacement of each member that stopped and
+//     stepped aside.
 //
 // Returns:
 //   - bool: False when a member kept the group in place.
 func stopMembers(
 	log *zerolog.Logger,
 	ctx context.Context,
-	group, members []*container.Container,
+	group, members, containers []*container.Container,
 	client Client,
 	config updateParams.Params,
 	failed map[container.ContainerID]error,
-	stopped map[container.ContainerID]container.ContainerID,
+	stepped map[container.ContainerID]*containerReplacement,
 ) bool {
 	for _, member := range slices.Backward(members) {
 		if ctx.Err() != nil {
-			skipCanceled(log, ctx, group, failed, stopped)
+			skipCanceled(log, ctx, group, failed, stepped)
 
 			return false
 		}
 
-		err := stopOne(log, ctx, group, member, client, config, failed, stopped)
+		err := stopOne(log, ctx, group, member, containers, client, config, failed, stepped)
 		if holdsMember(group, member, err) {
-			heldBy(group, member, err, failed, stopped)
-			startAgain(ctx, member, client, config, failed, err)
+			heldBy(group, member, err, failed, stepped)
+
+			startErr := startAgain(ctx, member, client, config)
+			if startErr != nil {
+				failed[member.ID()] = errors.Join(err, startErr)
+			}
 
 			return false
 		}
@@ -482,16 +342,16 @@ func stopMembers(
 //   - ctx: The canceled context.
 //   - containers: The containers to skip.
 //   - failed: Receives the skip of each container.
-//   - stopped: The containers stopped and removed so far.
+//   - stepped: The containers stopped and stepped aside so far.
 func skipCanceled(
 	log *zerolog.Logger,
 	ctx context.Context,
 	containers []*container.Container,
 	failed map[container.ContainerID]error,
-	stopped map[container.ContainerID]container.ContainerID,
+	stepped map[container.ContainerID]*containerReplacement,
 ) {
 	for _, c := range containers {
-		if settled(c, failed, stopped) {
+		if settled(c, failed, stepped) {
 			continue
 		}
 
@@ -508,10 +368,12 @@ func skipCanceled(
 // stopOne stops a single container, without the rest of its group, and
 // records the outcome.
 //
-// A running container whose stop fails is started again, since nothing
-// recreates it. Starting one that still runs does nothing. A container that
-// joins another container of its group is left for the group to start, since
-// the group first decides whether the namespace it joins stays.
+// Watchtower containers and containers not marked for restart keep running,
+// and the restart phase replaces Watchtower containers itself. A running
+// container whose stop fails starts again, since nothing recreates it.
+// Starting one that still runs does nothing. A container that joins another
+// container of the group starts with the group, once the group knows whether
+// the namespace it joins stays.
 //
 // Parameters:
 //   - log: Session logger.
@@ -519,10 +381,11 @@ func skipCanceled(
 //   - group: The containers stopped together with this one. When it joins one
 //     of them, the group decides when it starts again.
 //   - c: Container to stop.
+//   - containers: The containers in restart order, including the one to stop.
 //   - client: Container client for Docker operations.
 //   - config: Update options specifying stop timeout and other behaviors.
 //   - failed: Receives the error when the stop fails.
-//   - stopped: Receives the container when it was stopped and removed.
+//   - stepped: Receives the container's replacement when it stepped aside.
 //
 // Returns:
 //   - error: The error recorded in failed, nil when none was.
@@ -531,41 +394,57 @@ func stopOne(
 	ctx context.Context,
 	group []*container.Container,
 	c *container.Container,
+	containers []*container.Container,
 	client Client,
 	config updateParams.Params,
 	failed map[container.ContainerID]error,
-	stopped map[container.ContainerID]container.ContainerID,
+	stepped map[container.ContainerID]*containerReplacement,
 ) error {
-	stoppedNow, err := stopStaleContainer(log, ctx, c, client, config)
+	if c.IsWatchtower() {
+		log.Debug().
+			Str("container", c.Name()).
+			Str("image", c.ImageName()).
+			Msg("Skipping Watchtower container")
+
+		return nil
+	}
+
+	if !c.ToRestart() {
+		return nil
+	}
+
+	replacement, err := stopStaleContainer(log, ctx, c, containers, client, config, stepped)
 	if err != nil {
 		failed[c.ID()] = err
 
 		// A skipped or missing container is left as it is, and a member that
 		// joins another member is started by its group.
 		if !isSkip(err) && !holdsMember(group, c, err) {
-			startAgain(ctx, c, client, config, failed, err)
+			startErr := startAgain(ctx, c, client, config)
+			if startErr != nil {
+				failed[c.ID()] = errors.Join(err, startErr)
+			}
 		}
 
 		return failed[c.ID()]
 	}
 
-	if stoppedNow {
-		stopped[c.ID()] = ""
+	stepped[c.ID()] = replacement
 
-		log.Debug().
-			Str("container", c.Name()).
-			Str("image", c.ImageName()).
-			Msg("Stopped container")
-	}
+	log.Debug().
+		Str("container", c.Name()).
+		Str("image", c.ImageName()).
+		Msg("Stopped container")
 
 	return nil
 }
 
-// holdsMember reports whether a container still holds the network namespace
-// of a member of group after its stop returned err.
+// holdsMember reports whether a container still keeps a member of group in
+// place after its stop returned err.
 //
-// A container that could not be stopped keeps running in the namespace it
-// joins. One already gone holds none.
+// A container Watchtower could not stop keeps running against the containers
+// whose network it joins or that it has a legacy link to. One already gone
+// keeps none in place.
 //
 // Parameters:
 //   - group: The members whose namespaces count.
@@ -573,18 +452,19 @@ func stopOne(
 //   - err: The stop's error, nil when it succeeded.
 //
 // Returns:
-//   - bool: True when c was not stopped and joins a member of group.
+//   - bool: True when the container was not stopped and needs a member of
+//     the group.
 func holdsMember(group []*container.Container, c *container.Container, err error) bool {
-	return err != nil && !errors.Is(err, errContainerGone) && slices.ContainsFunc(group, c.JoinsNetworkOf)
+	return err != nil && !errors.Is(err, errContainerGone) && slices.ContainsFunc(group, c.NeedsRunning)
 }
 
 // heldBy records that a member which could not be stopped keeps the rest of
 // its group in place.
 //
-// The member keeps running in the namespace it joins. The group's first
-// container fails with the member's error. A rebound member is skipped, since
-// it keeps its network and that failure reports its error. The members not
-// stopped yet are skipped.
+// The member keeps running against the group's containers. The group's
+// first container fails with the member's error. Watchtower skips a rebound
+// member, since it keeps running unchanged and that failure reports its
+// error. It also skips the members it hasn't stopped yet.
 //
 // Parameters:
 //   - group: The container, followed by the rest of its group.
@@ -592,13 +472,13 @@ func holdsMember(group []*container.Container, c *container.Container, err error
 //   - err: The member's stop error.
 //   - failed: Receives the error of each container that failed or was
 //     skipped.
-//   - stopped: The containers stopped and removed so far.
+//   - stepped: The containers stopped and stepped aside so far.
 func heldBy(
 	group []*container.Container,
 	member *container.Container,
 	err error,
 	failed map[container.ContainerID]error,
-	stopped map[container.ContainerID]container.ContainerID,
+	stepped map[container.ContainerID]*containerReplacement,
 ) {
 	// The member's error is kept as text, so a skip of the member cannot
 	// make the container's failure read as a skip.
@@ -608,7 +488,7 @@ func heldBy(
 		failed[member.ID()] = skipped(fmt.Errorf("%w: %w", errGroupKept, err))
 	}
 
-	keepMembers(group, failed, stopped)
+	keepMembers(group, failed, stepped)
 }
 
 // keepMembers skips the members of a group that were left as they were.
@@ -616,14 +496,14 @@ func heldBy(
 // Parameters:
 //   - group: The container, followed by the rest of its group.
 //   - failed: Receives the skip of each member left as it was.
-//   - stopped: The containers stopped and removed so far.
+//   - stepped: The containers stopped and stepped aside so far.
 func keepMembers(
 	group []*container.Container,
 	failed map[container.ContainerID]error,
-	stopped map[container.ContainerID]container.ContainerID,
+	stepped map[container.ContainerID]*containerReplacement,
 ) {
 	for _, member := range group[1:] {
-		if !settled(member, failed, stopped) && member.ToRestart() {
+		if !settled(member, failed, stepped) && member.ToRestart() {
 			failed[member.ID()] = skipped(errGroupKept)
 		}
 	}
@@ -631,25 +511,25 @@ func keepMembers(
 
 // settled reports whether a container needs no skip for the rest of its group.
 //
-// A container stopped and removed already is recreated, and one with an
-// outcome keeps it.
+// Watchtower recreates a container that stopped and stepped aside already,
+// and one with an outcome keeps it.
 //
 // Parameters:
 //   - c: The container.
 //   - failed: The error of each container that failed or was skipped.
-//   - stopped: The containers stopped and removed so far.
+//   - stepped: The containers stopped and stepped aside so far.
 //
 // Returns:
-//   - bool: True when c was removed or has an outcome.
+//   - bool: True when the container stepped aside or has an outcome.
 func settled(
 	c *container.Container,
 	failed map[container.ContainerID]error,
-	stopped map[container.ContainerID]container.ContainerID,
+	stepped map[container.ContainerID]*containerReplacement,
 ) bool {
-	_, removed := stopped[c.ID()]
+	_, aside := stepped[c.ID()]
 	_, recorded := failed[c.ID()]
 
-	return removed || recorded
+	return aside || recorded
 }
 
 // splitReaching splits the members of a group by how they reach its first
@@ -669,51 +549,73 @@ func settled(
 //
 //nolint:nonamedreturns // Same-type returns need names.
 func splitReaching(group []*container.Container) (reaching, others []*container.Container) {
-	reached := []*container.Container{group[0]}
+	reaching = joiningNetworkOf(group[0], group[1:], (*container.Container).IsRebinding)
 
 	for _, member := range group[1:] {
-		if member.IsRebinding() && slices.ContainsFunc(reached, member.JoinsNetworkOf) {
-			reached = append(reached, member)
-			reaching = append(reaching, member)
-
-			continue
+		if !slices.Contains(reaching, member) {
+			others = append(others, member)
 		}
-
-		others = append(others, member)
 	}
 
 	return reaching, others
 }
 
-// startAgain starts a container whose stop or removal failed when it was
-// running.
+// joiningNetworkOf returns the candidates that join the network namespace of
+// a container itself or of another returned candidate.
 //
-// It may have stopped before its removal failed. Starting one that still runs
-// does nothing. A container that was paused is inspected again, since Docker
-// stops a paused container while Podman refuses to. One still paused is left
-// as it is, since neither starts a paused container, and one gone stays gone.
-// The inspect and the start keep ctx's values but not its cancellation and get
-// the stop timeout plus 30 seconds.
+// Each candidate must come after the container whose namespace it joins, as
+// in restart order.
+//
+// Parameters:
+//   - c: The container whose network namespace counts.
+//   - candidates: The containers that may join it, in restart order.
+//   - eligible: Reports whether to consider a candidate.
+//
+// Returns:
+//   - []*container.Container: The eligible candidates that join it, in
+//     candidate order.
+func joiningNetworkOf(
+	c *container.Container,
+	candidates []*container.Container,
+	eligible func(*container.Container) bool,
+) []*container.Container {
+	reached := []*container.Container{c}
+
+	for _, candidate := range candidates {
+		if eligible(candidate) && slices.ContainsFunc(reached, candidate.JoinsNetworkOf) {
+			reached = append(reached, candidate)
+		}
+	}
+
+	return reached[1:]
+}
+
+// startAgain starts a container that could not step aside for its
+// replacement if it ran before the update.
+//
+// It may have stopped before a later step failed. Starting one that still
+// runs does nothing. Watchtower inspects a paused container again, since
+// Docker stops a paused container while Podman refuses to. Watchtower leaves
+// one still paused, since neither starts a paused container, and one gone
+// stays gone. The inspect and the start keep the values of the update's
+// context but not its cancellation and get the stop timeout plus 30 seconds.
 //
 // Parameters:
 //   - ctx: The update's context.
-//   - c: The container whose stop or removal failed.
+//   - c: The container that could not step aside.
 //   - client: Container client for Docker operations.
 //   - config: Update options holding the stop timeout.
-//   - failed: Receives c's stop error joined with the start's when the start
-//     fails.
-//   - cause: The error that kept the container from being stopped and
-//     removed.
+//
+// Returns:
+//   - error: The client's error when the start fails, nil otherwise.
 func startAgain(
 	ctx context.Context,
 	c *container.Container,
 	client Client,
 	config updateParams.Params,
-	failed map[container.ContainerID]error,
-	cause error,
-) {
+) error {
 	if !c.IsRunning() {
-		return
+		return nil
 	}
 
 	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), config.DetachedTimeout())
@@ -722,12 +624,9 @@ func startAgain(
 	if c.IsPaused() {
 		current, err := client.GetContainer(startCtx, c.ID())
 		if cerrdefs.IsNotFound(err) || (err == nil && current.IsPaused()) {
-			return
+			return nil
 		}
 	}
 
-	err := client.StartContainerByID(startCtx, c.ID())
-	if err != nil {
-		failed[c.ID()] = errors.Join(cause, err)
-	}
+	return client.StartContainerByID(startCtx, c.ID()) //nolint:wrapcheck // The client's error already names the failed start.
 }

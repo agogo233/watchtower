@@ -413,6 +413,7 @@ func TestPreRun_loadsSettingsOnce(t *testing.T) {
 	mockClient := mockCmd.NewMockDockerClient(t)
 	mockClient.EXPECT().GetVersion().Return("1.47")
 	mockClient.EXPECT().ListContainers(mock.Anything, withFilter).Return(nil, nil)
+	mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil)
 
 	proc := newPreRunProcess(t, mockClient, selfDetection{})
 
@@ -444,6 +445,7 @@ func TestPreRun_scopeLabel(t *testing.T) {
 	mockClient.EXPECT().GetCurrentWatchtowerContainer(mock.Anything, selfID).Return(self, nil)
 	mockClient.EXPECT().GetVersion().Return("1.47").Maybe()
 	mockClient.EXPECT().ListContainers(mock.Anything, withFilter).Return(nil, nil).Maybe()
+	mockClient.EXPECT().ListContainersNamed(mock.Anything, container.TemporaryNamePattern).Return(nil, nil).Maybe()
 	mockClient.EXPECT().ListLabeledContainers(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 	mockClient.EXPECT().SetRestartPolicy(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
@@ -461,9 +463,9 @@ func TestPreRun_scopeLabel(t *testing.T) {
 	assert.False(t, proc.cfg.Filter.Predicate(unscoped), "a container without a scope is not selected")
 }
 
-// TestPreRun_RegistryTLSSettings verifies that the container client and the
-// update parameters receive registry TLS settings that follow the
-// registry-tls-skip and registry-tls-min-version configuration options,
+// TestPreRun_RegistryTLSSettings verifies that the update parameters receive
+// registry TLS settings that follow the registry-tls-skip and
+// registry-tls-min-version configuration options,
 // whether set by flag or by environment variable, with a flag taking
 // precedence over its environment variable.
 func TestPreRun_RegistryTLSSettings(t *testing.T) {
@@ -512,14 +514,6 @@ func TestPreRun_RegistryTLSSettings(t *testing.T) {
 			mockClient := mockCmd.NewMockDockerClient(t)
 			proc := newPreRunProcess(t, mockClient, selfDetection{})
 
-			var clientOptions containerClient.ClientOptions
-
-			proc.newClient = func(_ context.Context, _ *zerolog.Logger, opts containerClient.ClientOptions) (DockerClient, error) {
-				clientOptions = opts
-
-				return mockClient, nil
-			}
-
 			cmd := newTestRootCommand(t, tt.args...)
 
 			for key, value := range tt.env {
@@ -528,9 +522,9 @@ func TestPreRun_RegistryTLSSettings(t *testing.T) {
 
 			require.NoError(t, proc.preRun(cmd, nil))
 
-			assert.Equal(t, tt.wantSkip, clientOptions.Registry.TLSSkip)
-			assert.Equal(t, tt.wantMinVersion, clientOptions.Registry.TLSMinVersion)
-			assert.Equal(t, clientOptions.Registry, proc.cfg.UpdateParams(settings.RunOverrides{}).Registry)
+			registry := proc.cfg.UpdateParams(settings.RunOverrides{}).Registry
+			assert.Equal(t, tt.wantSkip, registry.TLSSkip)
+			assert.Equal(t, tt.wantMinVersion, registry.TLSMinVersion)
 		})
 	}
 }
@@ -1012,12 +1006,17 @@ func preRunExitHelper(t *testing.T, helperCase string) {
 			nil,
 		)
 
-		mockClient.EXPECT().GetContainer(mock.Anything, selfID).Return(old, nil).Once()
-		mockClient.EXPECT().StopContainer(mock.Anything, old, mock.Anything).Return(nil).Once()
-		mockClient.EXPECT().RenameContainer(mock.Anything, old, mock.Anything).Return(nil).Once()
-		mockClient.EXPECT().StartContainer(mock.Anything, old).Return(replacementID, nil).Once()
-		mockClient.EXPECT().GetContainer(mock.Anything, replacementID).Return(replacement, nil).Once()
-		mockClient.EXPECT().RemoveContainer(mock.Anything, old).Return(nil).Once()
+		// The old container steps aside under its old name before the
+		// orchestrator creates the replacement under the original one.
+		mock.InOrder(
+			mockClient.EXPECT().GetContainer(mock.Anything, selfID).Return(old, nil).Once(),
+			mockClient.EXPECT().StopContainer(mock.Anything, old, mock.Anything).Return(nil).Once(),
+			mockClient.EXPECT().RenameContainer(mock.Anything, old.ID(), old.OldWatchtowerName()).Return(nil).Once(),
+			mockClient.EXPECT().CreateContainer(mock.Anything, old, "watchtower").Return(replacementID, nil).Once(),
+			mockClient.EXPECT().StartContainerByID(mock.Anything, replacementID).Return(nil).Once(),
+			mockClient.EXPECT().GetContainer(mock.Anything, replacementID).Return(replacement, nil).Once(),
+			mockClient.EXPECT().RemoveContainer(mock.Anything, old).Return(nil).Once(),
+		)
 	case "invalid-restart-of-old-instance", "invalid-restart-of-old-instance-in-run-once",
 		"invalid-restart-of-old-instance-restarts-kept":
 		old := selfContainer("/watchtower-old-cccccccccccc", "")

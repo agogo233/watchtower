@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,7 +11,6 @@ import (
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/gofiber/fiber/v3"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -27,7 +24,10 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/container/oci"
 	"github.com/nicholas-fedor/watchtower/internal/git"
 	"github.com/nicholas-fedor/watchtower/internal/git/semver"
+	"github.com/nicholas-fedor/watchtower/internal/registry/auth"
+	"github.com/nicholas-fedor/watchtower/internal/registry/ratelimit"
 	gitConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/git"
+	registryConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/registry"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/containerfixture"
 	"github.com/nicholas-fedor/watchtower/internal/testutil/modelfixture"
@@ -55,10 +55,10 @@ func TestCheckForUpdates_DigestExtraction(t *testing.T) {
 	client := mockCheck.NewMockUpdateChecker(t)
 	running := imageContainer("my-app", "nginx:latest", "sha256:abc", "nginx@sha256:digest123")
 	client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{running}, nil)
-	client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything).
+	client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(false, container.ImageID("sha256:abc"), "", nil)
 
-	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, updateParams.Params{}, nil)
+	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, updateParams.Params{}, ratelimit.New(), nil)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	assert.Equal(t, "sha256:digest123", results[0].Digest)
@@ -74,7 +74,7 @@ func TestCheckForUpdates_ListingFailure(t *testing.T) {
 	client := mockCheck.NewMockUpdateChecker(t)
 	client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return(nil, listErr)
 
-	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, updateParams.Params{}, nil)
+	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, updateParams.Params{}, ratelimit.New(), nil)
 	require.ErrorIs(t, err, listErr)
 	require.EqualError(t, err, listErr.Error())
 	assert.Nil(t, results)
@@ -84,10 +84,10 @@ func TestCheckForUpdates_CheckContainerUpdateError(t *testing.T) {
 	client := mockCheck.NewMockUpdateChecker(t)
 	running := imageContainer("my-app", "nginx:latest", "sha256:abc")
 	client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{running}, nil)
-	client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything).
+	client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(false, container.ImageID(""), "", errors.New("registry unavailable"))
 
-	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, updateParams.Params{}, nil)
+	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, updateParams.Params{}, ratelimit.New(), nil)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	assert.Equal(t, "registry unavailable", results[0].Error)
@@ -100,7 +100,7 @@ func TestCheckForUpdates_ParamsPropagation(t *testing.T) {
 	client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{running}, nil)
 	client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.MatchedBy(func(p updateConfig.Policy) bool {
 		return p.MonitorOnly && p.NoPull && p.EnableChangelog && p.LabelPrecedence && p.CooldownDelay == 5*time.Minute
-	})).Return(true, container.ImageID("sha256:new"), "sha256:newdigest", nil)
+	}), mock.Anything).Return(true, container.ImageID("sha256:new"), "sha256:newdigest", nil)
 
 	params := updateParams.Params{
 		MonitorOnly:     true,
@@ -109,7 +109,7 @@ func TestCheckForUpdates_ParamsPropagation(t *testing.T) {
 		LabelPrecedence: true,
 		CooldownDelay:   5 * time.Minute,
 	}
-	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, params, nil)
+	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, params, ratelimit.New(), nil)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	assert.True(t, results[0].UpdateAvailable)
@@ -123,12 +123,12 @@ func TestCheckForUpdates_MixedStaleResults(t *testing.T) {
 	container2 := imageContainer("app2", "redis:latest", "sha256:def")
 
 	client.EXPECT().ListContainers(mock.Anything, mock.Anything).Return([]*container.Container{container1, container2}, nil)
-	client.EXPECT().CheckContainerUpdate(mock.Anything, container1, mock.Anything).
+	client.EXPECT().CheckContainerUpdate(mock.Anything, container1, mock.Anything, mock.Anything).
 		Return(true, container.ImageID("sha256:new1"), "sha256:digest1", nil)
-	client.EXPECT().CheckContainerUpdate(mock.Anything, container2, mock.Anything).
+	client.EXPECT().CheckContainerUpdate(mock.Anything, container2, mock.Anything, mock.Anything).
 		Return(false, container.ImageID("sha256:def"), "", nil)
 
-	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, updateParams.Params{}, nil)
+	results, err := CheckForUpdates(newTestLogger(t), t.Context(), client, nil, updateParams.Params{}, ratelimit.New(), nil)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 	assert.True(t, results[0].UpdateAvailable)
@@ -156,7 +156,7 @@ func TestCheckForUpdates_GitNoPullSkipsCheck(t *testing.T) {
 		Git: gitConfig.Defaults{
 			Enable: true,
 		},
-	}, gitClient)
+	}, ratelimit.New(), gitClient)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	assert.Equal(t, "git", results[0].UpdateSource)
@@ -184,7 +184,7 @@ func TestCheckForUpdates_GitCommitField(t *testing.T) {
 		Git: gitConfig.Defaults{
 			Enable: true,
 		},
-	}, git.New(newTestLogger(t), git.Options{Timeout: time.Second}))
+	}, ratelimit.New(), git.New(newTestLogger(t), git.Options{Timeout: time.Second}))
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	assert.Equal(t, "git", results[0].UpdateSource)
@@ -234,73 +234,31 @@ func initCheckGitRepoWithTag(t *testing.T, tag string) (string, string, string) 
 	return dir, branch, commit
 }
 
-func TestExtractFilterParams(t *testing.T) {
+// Test_splitFilterValues verifies that the values of a filter parameter are
+// split on commas, trimmed, and stripped of empty entries, whether the
+// parameter is repeated or lists several entries in one value.
+func Test_splitFilterValues(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
-		name      string
-		query     string
-		key       string
-		wantEmpty bool
-		wantVals  []string
+		name   string
+		values []string
+		want   []string
 	}{
-		{
-			name:      "no params",
-			query:     "",
-			key:       "name",
-			wantEmpty: true,
-		},
-		{
-			name:     "single value",
-			query:    "?name=my-container",
-			key:      "name",
-			wantVals: []string{"my-container"},
-		},
-		{
-			name:     "comma-separated values",
-			query:    "?name=container1,container2",
-			key:      "name",
-			wantVals: []string{"container1", "container2"},
-		},
-		{
-			name:     "multiple params",
-			query:    "?name=app1&name=app2",
-			key:      "name",
-			wantVals: []string{"app1", "app2"},
-		},
-		{
-			name:      "empty value filtered out",
-			query:     "?name=",
-			key:       "name",
-			wantEmpty: true,
-		},
-		{
-			name:     "whitespace trimmed",
-			query:    "?name=%20app1%20&name=app2",
-			key:      "name",
-			wantVals: []string{"app1", "app2"},
-		},
+		{name: "no values", values: nil, want: nil},
+		{name: "single value", values: []string{"my-container"}, want: []string{"my-container"}},
+		{name: "comma-separated values", values: []string{"container1,container2"}, want: []string{"container1", "container2"}},
+		{name: "repeated parameter", values: []string{"app1", "app2"}, want: []string{"app1", "app2"}},
+		{name: "empty value filtered out", values: []string{""}, want: nil},
+		{name: "empty entries filtered out", values: []string{",app1,,app2,"}, want: []string{"app1", "app2"}},
+		{name: "whitespace trimmed", values: []string{" app1 ", "app2"}, want: []string{"app1", "app2"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			app := fiber.New(fiber.Config{})
-			app.Get("/test", func(c fiber.Ctx) error {
-				vals := extractFilterParams(c, tt.key)
-				if tt.wantEmpty {
-					assert.Empty(t, vals)
-				} else {
-					assert.Equal(t, tt.wantVals, vals)
-				}
+			t.Parallel()
 
-				return c.SendStatus(http.StatusOK)
-			})
-
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test"+tt.query, nil)
-			resp, err := app.Test(req)
-			require.NoError(t, err)
-
-			defer resp.Body.Close()
-
-			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, tt.want, splitFilterValues(tt.values))
 		})
 	}
 }
@@ -541,13 +499,13 @@ func TestCheckRegistrySource(t *testing.T) {
 		t.Parallel()
 
 		client := mockCheck.NewMockUpdateChecker(t)
-		client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything).
+		client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			Return(false, container.ImageID(""), "", errors.New("registry unreachable"))
 
 		c := imageContainer("/app", "app:latest", "sha256:abc")
 
 		var result ContainerCheck
-		checkRegistrySource(t.Context(), newTestLogger(t), client, c, updateParams.Params{}, &result)
+		checkRegistrySource(t.Context(), newTestLogger(t), client, c, updateParams.Params{}, auth.NewSession(registryConfig.Registry{}, ratelimit.New()), &result)
 
 		assert.Equal(t, "registry", result.UpdateSource)
 		assert.Equal(t, "registry unreachable", result.Error)
@@ -560,13 +518,13 @@ func TestCheckRegistrySource(t *testing.T) {
 		t.Parallel()
 
 		client := mockCheck.NewMockUpdateChecker(t)
-		client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything).
+		client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			Return(true, container.ImageID("sha256:def"), "sha256:def", nil)
 
 		c := imageContainer("/app", "app:latest", "sha256:abc")
 
 		var result ContainerCheck
-		checkRegistrySource(t.Context(), newTestLogger(t), client, c, updateParams.Params{}, &result)
+		checkRegistrySource(t.Context(), newTestLogger(t), client, c, updateParams.Params{}, auth.NewSession(registryConfig.Registry{}, ratelimit.New()), &result)
 
 		assert.Equal(t, "registry", result.UpdateSource)
 		assert.True(t, result.UpdateAvailable)
@@ -579,13 +537,13 @@ func TestCheckRegistrySource(t *testing.T) {
 		t.Parallel()
 
 		client := mockCheck.NewMockUpdateChecker(t)
-		client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything).
+		client.EXPECT().CheckContainerUpdate(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			Return(false, container.ImageID(""), "", nil)
 
 		c := imageContainer("/app", "app:latest", "sha256:abc")
 
 		var result ContainerCheck
-		checkRegistrySource(t.Context(), newTestLogger(t), client, c, updateParams.Params{}, &result)
+		checkRegistrySource(t.Context(), newTestLogger(t), client, c, updateParams.Params{}, auth.NewSession(registryConfig.Registry{}, ratelimit.New()), &result)
 
 		assert.Equal(t, "registry", result.UpdateSource)
 		assert.False(t, result.UpdateAvailable)

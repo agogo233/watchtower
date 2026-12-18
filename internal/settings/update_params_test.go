@@ -19,6 +19,7 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/settings/config/lifecycle"
 	"github.com/nicholas-fedor/watchtower/internal/settings/config/mode"
 	"github.com/nicholas-fedor/watchtower/internal/settings/config/registry"
+	"github.com/nicholas-fedor/watchtower/internal/settings/config/schedule"
 	"github.com/nicholas-fedor/watchtower/internal/settings/config/update"
 )
 
@@ -37,6 +38,9 @@ func TestUpdateParamsAssignsEveryField(t *testing.T) {
 		},
 		Mode: mode.Mode{
 			RunOnce: false,
+		},
+		Schedule: schedule.Schedule{
+			ContainerSchedules: true,
 		},
 		Update: update.Update{
 			Cleanup:             true,
@@ -139,10 +143,12 @@ func TestUpdateParamsAssignsEveryField(t *testing.T) {
 	assert.Equal(t, cfg.Registry, params.Registry)
 	assert.Equal(t, cfg.Docker, params.Docker)
 	assert.True(t, params.GitComposeStash)
+	assert.True(t, params.ContainerSchedules)
 	assert.Equal(t, "/compose/demo", params.ComposeProjects["demo"])
 
 	// Exhaustiveness: every exported field must be non-zero in this fixture
 	// (Filter is a func; RunOnce and SkipSelfUpdate come from overrides).
+	// Target is the exception, since each session chooses its own targets.
 	val := reflect.ValueOf(params)
 	typ := val.Type()
 
@@ -153,6 +159,8 @@ func TestUpdateParamsAssignsEveryField(t *testing.T) {
 		switch field.Name {
 		case "Filter":
 			assert.False(t, fv.IsNil(), "Filter must be assigned")
+		case "Target":
+			assert.True(t, fv.IsNil(), "Target must be left for the session to set")
 		default:
 			assert.False(t, fv.IsZero(), "field %s must be assigned by UpdateParams", field.Name)
 		}
@@ -195,7 +203,6 @@ func TestClientOptionsMapsClientAndCompat(t *testing.T) {
 		Client: client.Client{
 			IncludeStopped:    true,
 			IncludeRestarting: true,
-			ReviveStopped:     true,
 			RemoveVolumes:     true,
 			WarnOnHeadFailure: "always",
 		},
@@ -203,16 +210,13 @@ func TestClientOptionsMapsClientAndCompat(t *testing.T) {
 			DisableMemorySwappiness: true,
 			CPUCopyMode:             "auto",
 		},
-		Registry: registry.Registry{TLSMinVersion: "TLS1.3", TLSSkip: true},
 	}
 
 	opts := cfg.ClientOptions()
 	assert.True(t, opts.IncludeStopped)
 	assert.True(t, opts.IncludeRestarting)
-	assert.True(t, opts.ReviveStopped)
 	assert.True(t, opts.RemoveVolumes)
 	assert.True(t, opts.DisableMemorySwappiness)
 	assert.Equal(t, "auto", opts.CPUCopyMode)
 	assert.Equal(t, "always", string(opts.WarnOnHeadFailed))
-	assert.Equal(t, cfg.Registry, opts.Registry)
 }

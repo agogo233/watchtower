@@ -3,6 +3,7 @@ package container
 import (
 	"bytes"
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	dockerContainer "github.com/moby/moby/api/types/container"
+	dockerMount "github.com/moby/moby/api/types/mount"
 
 	"github.com/nicholas-fedor/watchtower/internal/container/labels"
 	updateConfig "github.com/nicholas-fedor/watchtower/internal/settings/config/update"
@@ -465,6 +467,37 @@ func TestContainer_IsMonitorOnly(t *testing.T) {
 	}
 }
 
+// TestContainer_IsCleanupEnabled verifies that the cleanup label, the cleanup
+// configuration option and label precedence each reach the decision.
+func TestContainer_IsCleanupEnabled(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		labels map[string]string
+		policy updateConfig.Policy
+		want   bool
+	}{
+		{name: "option alone", policy: updateConfig.Policy{Cleanup: true}, want: true},
+		{name: "label alone", labels: map[string]string{labels.Cleanup: "true"}, want: true},
+		{
+			name:   "label false wins with precedence",
+			labels: map[string]string{labels.Cleanup: "false"},
+			policy: updateConfig.Policy{Cleanup: true, LabelPrecedence: true},
+			want:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := MockContainer(containerfixture.WithLabels(tt.labels))
+			assert.Equal(t, tt.want, c.IsCleanupEnabled(tt.policy))
+		})
+	}
+}
+
 func TestContainer_IsNoPull(t *testing.T) {
 	type args struct {
 		policy updateConfig.Policy
@@ -538,6 +571,83 @@ func TestContainer_IsNoPull(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := tt.c.IsNoPull(tt.args.policy)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestContainer_AllowsUpdateOnStart verifies that only a false
+// update-on-container-start label opts a container out of updates on its
+// first start. An invalid value counts as unset.
+func TestContainer_AllowsUpdateOnStart(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// containerLabels holds the container's labels.
+		containerLabels map[string]string
+		want            bool
+	}{
+		{name: "label not set", containerLabels: map[string]string{}, want: true},
+		{name: "false", containerLabels: map[string]string{labels.UpdateOnContainerStart: "false"}, want: false},
+		{name: "true", containerLabels: map[string]string{labels.UpdateOnContainerStart: "true"}, want: true},
+		{name: "invalid value", containerLabels: map[string]string{labels.UpdateOnContainerStart: "never"}, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := &Container{
+				containerInfo: &dockerContainer.InspectResponse{
+					Name:   "/test-container",
+					Config: &dockerContainer.Config{Labels: tt.containerLabels},
+				},
+			}
+
+			assert.Equal(t, tt.want, c.AllowsUpdateOnStart())
+		})
+	}
+}
+
+// TestContainer_Schedule verifies that Schedule returns the label's cron
+// expression without the spaces and quotes around it and that an empty or
+// invalid expression counts as unset.
+func TestContainer_Schedule(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// containerLabels holds the container's labels.
+		containerLabels map[string]string
+		want            string
+	}{
+		{name: "label not set", containerLabels: map[string]string{}, want: ""},
+		{name: "six fields", containerLabels: map[string]string{labels.Schedule: "0 0 4 * * *"}, want: "0 0 4 * * *"},
+		{name: "five fields", containerLabels: map[string]string{labels.Schedule: "0 4 * * 1"}, want: "0 4 * * 1"},
+		{name: "descriptor", containerLabels: map[string]string{labels.Schedule: "@every 6h"}, want: "@every 6h"},
+		{
+			// Compose keeps the quotes of a label written in list form.
+			name:            "quotes and spaces around it",
+			containerLabels: map[string]string{labels.Schedule: ` "0 0 4 * * *" `},
+			want:            "0 0 4 * * *",
+		},
+		{name: "empty", containerLabels: map[string]string{labels.Schedule: ""}, want: ""},
+		{name: "only quotes", containerLabels: map[string]string{labels.Schedule: `""`}, want: ""},
+		{name: "not a cron expression", containerLabels: map[string]string{labels.Schedule: "every day"}, want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := &Container{
+				containerInfo: &dockerContainer.InspectResponse{
+					Name:   "/test-container",
+					Config: &dockerContainer.Config{Labels: tt.containerLabels},
+				},
+			}
+
+			assert.Equal(t, tt.want, c.Schedule())
 		})
 	}
 }
@@ -1102,53 +1212,63 @@ func TestContainer_getBoolLabelValue(t *testing.T) {
 }
 
 // TestContainer_LifecycleUser verifies that each lifecycle hook ID comes from
-// its label when the label holds a valid ID, and from the configured default
-// when the label is unset, not a number, negative or above the maximum.
+// its label when the label is a valid ID and from its default otherwise,
+// and that each ID greater than 0 replaces only its part of the container's
+// configured user. A GID alone must keep the configured user.
 func TestContainer_LifecycleUser(t *testing.T) {
 	t.Parallel()
 
-	const (
-		defaultUID = 500
-		defaultGID = 600
-	)
-
 	tests := []struct {
-		name    string
-		labels  map[string]string
-		wantUID int
-		wantGID int
+		name   string
+		labels map[string]string
+		// configured is the container's configured user.
+		configured string
+		defaultUID int
+		defaultGID int
+		want       string
 	}{
 		{
-			name:    "both labels set",
-			labels:  map[string]string{labels.LifecycleUID: "1000", labels.LifecycleGID: "1001"},
-			wantUID: 1000,
-			wantGID: 1001,
+			name:       "both labels set",
+			labels:     map[string]string{labels.LifecycleUID: "1000", labels.LifecycleGID: "1001"},
+			defaultUID: 500,
+			defaultGID: 600,
+			want:       "1000:1001",
 		},
-		{name: "no labels", labels: map[string]string{}, wantUID: defaultUID, wantGID: defaultGID},
+		{name: "defaults without labels", labels: map[string]string{}, defaultUID: 500, defaultGID: 600, want: "500:600"},
+		{name: "neither ID", labels: map[string]string{}, configured: "1000:1000", want: ""},
 		{
-			name:    "UID label only",
-			labels:  map[string]string{labels.LifecycleUID: "0"},
-			wantUID: 0,
-			wantGID: defaultGID,
-		},
-		{
-			name:    "UID that is not a number",
-			labels:  map[string]string{labels.LifecycleUID: "invalid", labels.LifecycleGID: "1001"},
-			wantUID: defaultUID,
-			wantGID: 1001,
+			name:       "UID label of 0 keeps the configured UID",
+			labels:     map[string]string{labels.LifecycleUID: "0"},
+			configured: "1000:1000",
+			defaultUID: 500,
+			defaultGID: 600,
+			want:       "1000:600",
 		},
 		{
-			name:    "negative GID",
-			labels:  map[string]string{labels.LifecycleGID: "-100"},
-			wantUID: defaultUID,
-			wantGID: defaultGID,
+			name:       "UID that is not a number",
+			labels:     map[string]string{labels.LifecycleUID: "invalid", labels.LifecycleGID: "1001"},
+			defaultUID: 500,
+			want:       "500:1001",
 		},
 		{
-			name:    "IDs above the maximum",
-			labels:  map[string]string{labels.LifecycleUID: "3000000000", labels.LifecycleGID: "5000000000"},
-			wantUID: defaultUID,
-			wantGID: defaultGID,
+			name:       "negative GID",
+			labels:     map[string]string{labels.LifecycleGID: "-100"},
+			defaultUID: 500,
+			defaultGID: 600,
+			want:       "500:600",
 		},
+		{
+			name:       "IDs above the maximum",
+			labels:     map[string]string{labels.LifecycleUID: "3000000000", labels.LifecycleGID: "5000000000"},
+			defaultUID: 500,
+			defaultGID: 600,
+			want:       "500:600",
+		},
+		{name: "UID only", labels: map[string]string{labels.LifecycleUID: "2000"}, configured: "1000:1000", want: "2000:1000"},
+		{name: "GID only", labels: map[string]string{labels.LifecycleGID: "3000"}, configured: "1000:1000", want: "1000:3000"},
+		{name: "GID only with a named user", labels: map[string]string{labels.LifecycleGID: "3000"}, configured: "app", want: "app:3000"},
+		{name: "GID only in a root container", labels: map[string]string{labels.LifecycleGID: "3000"}, want: ":3000"},
+		{name: "UID only without a configured group", labels: map[string]string{labels.LifecycleUID: "2000"}, configured: "1000", want: "2000"},
 	}
 
 	for _, tt := range tests {
@@ -1158,13 +1278,11 @@ func TestContainer_LifecycleUser(t *testing.T) {
 			c := &Container{
 				containerInfo: &dockerContainer.InspectResponse{
 					Name:   "/test-container",
-					Config: &dockerContainer.Config{Labels: tt.labels},
+					Config: &dockerContainer.Config{Labels: tt.labels, User: tt.configured},
 				},
 			}
 
-			uid, gid := c.LifecycleUser(defaultUID, defaultGID)
-			assert.Equal(t, tt.wantUID, uid)
-			assert.Equal(t, tt.wantGID, gid)
+			assert.Equal(t, tt.want, c.LifecycleUser(tt.defaultUID, tt.defaultGID))
 		})
 	}
 }
@@ -1325,6 +1443,12 @@ func TestContainer_InvalidLabelsWarnOnce(t *testing.T) {
 			labels:  map[string]string{labels.CooldownDelay: "soon"},
 			message: "Failed to parse cooldown-delay label, using global value",
 			read:    func(c *Container) { c.CooldownDelay(updateConfig.Policy{}) },
+		},
+		{
+			name:    "schedule",
+			labels:  map[string]string{labels.Schedule: "every day"},
+			message: "Ignoring invalid schedule label",
+			read:    func(c *Container) { c.Schedule() },
 		},
 		{
 			name:    "boolean label",
@@ -1538,6 +1662,116 @@ func TestContainer_SuccessorChain(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.want, c.SuccessorChain())
+		})
+	}
+}
+
+// TestContainer_KeptVolumes verifies that the kept-volumes label reads as the
+// recorded volumes the container mounts there, and that a missing, unreadable
+// or image-supplied label reads as none. The method leaves out a recorded
+// volume the container does not mount at its destination, since anyone can
+// set the label, and one that a recreation would still mount by name, since
+// the host config names it elsewhere or in another form.
+func TestContainer_KeptVolumes(t *testing.T) {
+	t.Parallel()
+
+	// recorded is a label recording two volumes, one with a trailing slash.
+	recorded := `[{"destination": "/data", "volume": "anonymous-data", "form": "bind"},
+		{"destination": "/cache/", "volume": "anonymous-cache", "form": "mount", "noCopy": true}]`
+
+	// mounts are the container's mounts of both recorded volumes.
+	mounts := []dockerContainer.MountPoint{
+		{Type: dockerMount.TypeVolume, Name: "anonymous-data", Destination: "/data"},
+		{Type: dockerMount.TypeVolume, Name: "anonymous-cache", Destination: "/cache"},
+	}
+
+	// binds and volumeMounts declare both recorded volumes as a recreation
+	// that kept them does.
+	binds := []string{"anonymous-data:/data:nocopy"}
+	volumeMounts := []dockerMount.Mount{{Type: dockerMount.TypeVolume, Source: "anonymous-cache", Target: "/cache/"}}
+
+	// cacheOnly is the recorded cache volume alone.
+	cacheOnly := []KeptVolume{{Destination: "/cache/", Volume: "anonymous-cache", Form: "mount", NoCopy: true}}
+
+	tests := []struct {
+		// name is the subtest name.
+		name string
+		// label is the kept-volumes label, where empty counts as none.
+		label string
+		// mounts are the container's mount points.
+		mounts []dockerContainer.MountPoint
+		// binds are the host config binds.
+		binds []string
+		// volumeMounts are the host config mounts.
+		volumeMounts []dockerMount.Mount
+		// imageLabel is the kept-volumes label the image supplies, or empty.
+		imageLabel string
+		// want is the volumes the label reads as.
+		want []KeptVolume
+	}{
+		{name: "no label", mounts: mounts, binds: binds, volumeMounts: volumeMounts},
+		{name: "unreadable label", label: "not json", mounts: mounts, binds: binds, volumeMounts: volumeMounts},
+		{name: "supplied by the image", label: recorded, mounts: mounts, binds: binds, volumeMounts: volumeMounts, imageLabel: recorded},
+		{
+			name:         "recorded volumes",
+			label:        recorded,
+			mounts:       mounts,
+			binds:        binds,
+			volumeMounts: volumeMounts,
+			want: []KeptVolume{
+				{Destination: "/data", Volume: "anonymous-data", Form: "bind", NoCopy: false},
+				{Destination: "/cache/", Volume: "anonymous-cache", Form: "mount", NoCopy: true},
+			},
+		},
+		{
+			name:  "volumes the container does not mount there",
+			label: recorded,
+			mounts: []dockerContainer.MountPoint{
+				{Type: dockerMount.TypeVolume, Name: "anonymous-data", Destination: "/other"},
+				{Type: dockerMount.TypeVolume, Name: "anonymous-cache", Destination: "/cache"},
+				{Type: dockerMount.TypeBind, Source: "/srv/data", Destination: "/data"},
+			},
+			binds:        binds,
+			volumeMounts: volumeMounts,
+			want:         cacheOnly,
+		},
+		{
+			name:         "a volume the host config does not name",
+			label:        recorded,
+			mounts:       mounts,
+			volumeMounts: volumeMounts,
+			want:         cacheOnly,
+		},
+		{
+			name:         "a volume the host config also names elsewhere",
+			label:        recorded,
+			mounts:       mounts,
+			binds:        []string{"anonymous-data:/data:nocopy", "anonymous-data:/backup"},
+			volumeMounts: volumeMounts,
+			want:         cacheOnly,
+		},
+		{
+			name:         "a volume declared in another form than recorded",
+			label:        recorded,
+			mounts:       mounts,
+			volumeMounts: append(slices.Clone(volumeMounts), dockerMount.Mount{Type: dockerMount.TypeVolume, Source: "anonymous-data", Target: "/data"}),
+			want:         cacheOnly,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := MockContainer(
+				containerfixture.WithLabels(map[string]string{labels.KeptVolumes: tt.label}),
+				containerfixture.WithInspectMounts(tt.mounts),
+				containerfixture.WithBinds(tt.binds),
+				containerfixture.WithMounts(tt.volumeMounts),
+				containerfixture.WithImageLabels(map[string]string{labels.KeptVolumes: tt.imageLabel}),
+			)
+
+			assert.Equal(t, tt.want, c.KeptVolumes())
 		})
 	}
 }

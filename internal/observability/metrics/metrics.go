@@ -17,14 +17,33 @@ var metricsOnce sync.Once
 
 // Metric holds data points from a Watchtower scan.
 type Metric struct {
-	Scanned   int `json:"scanned"`
-	Updated   int `json:"updated"`
-	Failed    int `json:"failed"`
-	Restarted int `json:"restarted"`
-	Skipped   int `json:"skipped"`
-	// ScanFailed reports that the scan ended in an error. The counts are then
-	// those the scan reached before it failed.
-	ScanFailed bool `json:"scan_failed,omitempty"`
+	// Containers lists the containers the scan updated, restarted, or failed
+	// to update.
+	Containers []ContainerOutcome `json:"containers,omitempty"`
+	ScanCounts
+}
+
+// ScanCounts holds the container counts of one scan.
+type ScanCounts struct {
+	Scanned    int  `doc:"Containers scanned for updates."                                                                                                          json:"scanned"`
+	Updated    int  `doc:"Containers updated."                                                                                                                      json:"updated"`
+	Failed     int  `doc:"Containers whose update failed."                                                                                                          json:"failed"`
+	Restarted  int  `doc:"Containers restarted because of a linked dependency."                                                                                     json:"restarted"`
+	Skipped    int  `doc:"Containers skipped."                                                                                                                      json:"skipped"`
+	Stale      int  `doc:"Containers with a newer image that were not updated. A container whose update failed or was skipped counts as failed or skipped instead." json:"stale"`
+	ScanFailed bool `doc:"True when the scan ended in an error. The counts are then those the scan reached. Omitted otherwise."                                     json:"scan_failed,omitempty"`
+}
+
+// ContainerOutcome describes what a scan did to one container.
+type ContainerOutcome struct {
+	Name                string `doc:"Name of the container."                                                                             json:"name"`
+	Image               string `doc:"Image reference of the container, such as nginx:latest."                                            json:"image"`
+	ImageID             string `doc:"Local image config ID of the image the container ran before the scan."                              json:"image_id"`
+	LatestImageID       string `doc:"Local image config ID of the newest image the scan found. Equal to image_id unless one is newer."   json:"latest_image_id"`
+	State               string `doc:"What the scan did to the container."                                                                json:"state"                           enum:"Updated,Restarted,Failed"`
+	Error               string `doc:"Why the update failed. Omitted for the other states."                                               json:"error,omitempty"`
+	CurrentImageVersion string `doc:"OCI org.opencontainers.image.version of the image the container ran before the scan, when present." json:"current_image_version,omitempty"`
+	LatestImageVersion  string `doc:"OCI org.opencontainers.image.version of the newest image, when present."                            json:"latest_image_version,omitempty"`
 }
 
 // Metrics handles processing and exposing scan metrics.
@@ -34,6 +53,11 @@ type Metrics struct {
 	failed             prometheus.Gauge   // Gauge for failed containers.
 	restarted          prometheus.Gauge   // Gauge for restarted containers.
 	skipped            prometheus.Gauge   // Gauge for skipped containers.
+	stale              prometheus.Gauge   // Gauge for stale containers.
+	scannedTotal       prometheus.Counter // Counter for total scanned containers.
+	updatedTotal       prometheus.Counter // Counter for total updated containers.
+	failedTotal        prometheus.Counter // Counter for total failed containers.
+	skippedTotal       prometheus.Counter // Counter for total skipped containers.
 	restartedTotal     prometheus.Counter // Counter for total restarted containers.
 	total              prometheus.Counter // Counter for total scans.
 	skippedScans       prometheus.Counter // Counter for skipped scans.
@@ -91,6 +115,26 @@ func NewWithRegistry(registry prometheus.Registerer) (*Metrics, error) {
 			Name: "watchtower_containers_skipped",
 			Help: "Number of containers skipped during the last scan",
 		}),
+		stale: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "watchtower_containers_stale",
+			Help: "Number of containers with a newer image that were not updated during the last scan",
+		}),
+		scannedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "watchtower_containers_scanned_total",
+			Help: "Total number of containers scanned for changes since watchtower started",
+		}),
+		updatedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "watchtower_containers_updated_total",
+			Help: "Total number of containers updated since watchtower started",
+		}),
+		failedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "watchtower_containers_failed_total",
+			Help: "Total number of containers where update failed since watchtower started",
+		}),
+		skippedTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "watchtower_containers_skipped_total",
+			Help: "Total number of containers skipped since watchtower started",
+		}),
 		restartedTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "watchtower_containers_restarted_total",
 			Help: "Total number of containers restarted due to linked dependencies",
@@ -141,6 +185,7 @@ func NewWithRegistry(registry prometheus.Registerer) (*Metrics, error) {
 		&metrics.failed,
 		&metrics.restarted,
 		&metrics.skipped,
+		&metrics.stale,
 		&metrics.imageBytes,
 		&metrics.imageReclaimable,
 		&metrics.diskSpaceMaxBytes,
@@ -159,6 +204,10 @@ func NewWithRegistry(registry prometheus.Registerer) (*Metrics, error) {
 	}
 
 	counters := []*prometheus.Counter{
+		&metrics.scannedTotal,
+		&metrics.updatedTotal,
+		&metrics.failedTotal,
+		&metrics.skippedTotal,
 		&metrics.restartedTotal,
 		&metrics.total,
 		&metrics.skippedScans,
@@ -334,6 +383,7 @@ func (m *Metrics) GetLastScan() *HistoryEntry {
 	// The newest entry sits just before the next write position, which stays
 	// at 0 until the buffer is full.
 	last := m.history[(m.historyIdx+len(m.history)-1)%len(m.history)]
+	last.Containers = slices.Clone(last.Containers)
 
 	return &last
 }
@@ -344,14 +394,11 @@ const historyBufferSize = 500
 
 // HistoryEntry represents a single scan record in the history ring buffer.
 type HistoryEntry struct {
-	Timestamp time.Time `json:"timestamp"`
-	Scanned   int       `json:"scanned"`
-	Updated   int       `json:"updated"`
-	Failed    int       `json:"failed"`
-	Restarted int       `json:"restarted"`
-	Skipped   int       `json:"skipped"`
-	// ScanFailed reports that the scan ended in an error.
-	ScanFailed bool `json:"scan_failed,omitempty"`
+	Timestamp time.Time `doc:"When the scan was recorded." json:"timestamp"`
+	// Containers lists the containers the scan updated, restarted, or failed
+	// to update.
+	Containers []ContainerOutcome `doc:"The containers the scan updated, restarted, or failed to update. Omitted when it changed none." json:"containers,omitempty"`
+	ScanCounts
 }
 
 // RecordHistory stores a scan result in the ring buffer.
@@ -362,12 +409,8 @@ func (m *Metrics) RecordHistory(metric *Metric) {
 
 	entry := HistoryEntry{
 		Timestamp:  time.Now().UTC(),
-		Scanned:    metric.Scanned,
-		Updated:    metric.Updated,
-		Failed:     metric.Failed,
-		Restarted:  metric.Restarted,
-		Skipped:    metric.Skipped,
-		ScanFailed: metric.ScanFailed,
+		Containers: slices.Clone(metric.Containers),
+		ScanCounts: metric.ScanCounts,
 	}
 
 	if len(m.history) < historyBufferSize {
@@ -407,6 +450,10 @@ func (m *Metrics) GetHistory(since, until *time.Time, limit int) []HistoryEntry 
 		result = result[len(result)-limit:]
 	}
 
+	for i := range result {
+		result[i].Containers = slices.Clone(result[i].Containers)
+	}
+
 	return result
 }
 
@@ -433,6 +480,14 @@ func (m *Metrics) HandleUpdate() {
 			m.failed.Set(float64(change.Failed))
 			m.restarted.Set(float64(change.Restarted))
 			m.skipped.Set(float64(change.Skipped))
+			m.stale.Set(float64(change.Stale))
+
+			// The gauges describe the last scan alone. The counters keep
+			// the outcomes of every scan, whichever containers it checked.
+			m.scannedTotal.Add(float64(change.Scanned))
+			m.updatedTotal.Add(float64(change.Updated))
+			m.failedTotal.Add(float64(change.Failed))
+			m.skippedTotal.Add(float64(change.Skipped))
 			m.restartedTotal.Add(float64(change.Restarted))
 
 			m.RecordHistory(change)
